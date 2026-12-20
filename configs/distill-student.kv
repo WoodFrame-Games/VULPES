@@ -1,0 +1,23 @@
+# Студент для дистилляции: меньше учителя (0.52M), та же токенизаторная база (1024).
+dim = 96
+layers = 1
+heads = 4
+kv-heads = 2
+ffn = 256
+ctx = 128
+rope-base = 10000
+eps = 1e-5
+tie = 1
+
+steps = 300
+batch = 8
+lr = 5e-3
+warmup = 30
+min-lr-ratio = 0.1
+wd = 0.1
+clip = 1.0
+log-every = 50
+seed = 7
+
+alpha = 0.5
+temp-distill = 2.0

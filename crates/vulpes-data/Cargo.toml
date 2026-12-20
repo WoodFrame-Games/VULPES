@@ -1,0 +1,9 @@
+[package]
+name = "vulpes-data"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+vulpes-core = { path = "../vulpes-core" }
+vulpes-tokenizer = { path = "../vulpes-tokenizer" }

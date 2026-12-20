@@ -1,0 +1,572 @@
+//! VULPES command line: tokenizer, train, distill, generate, export-gguf, inspect.
+
+use std::collections::HashMap;
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::process::exit;
+use std::time::Instant;
+
+use vulpes_core::{Ctx, Rng};
+use vulpes_data::Dataset;
+use vulpes_gguf::{llama_meta, model_tensors, read_gguf, write_gguf, MetaValue};
+use vulpes_nn::{sample, Llama, LlamaConfig};
+use vulpes_tokenizer::Tokenizer;
+use vulpes_train::{train, Teacher, TrainConfig};
+
+fn main() {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.is_empty() {
+        help();
+        return;
+    }
+    match argv[0].as_str() {
+        "tokenizer" => tokenizer_cmd(&argv[1..]),
+        "train" => train_cmd(&argv[1..]),
+        "distill" => distill_cmd(&argv[1..]),
+        "generate" => generate_cmd(&argv[1..]),
+        "chat" => chat_cmd(&argv[1..]),
+        "export-gguf" => export_cmd(&argv[1..]),
+        "inspect" => inspect_cmd(&argv[1..]),
+        "help" | "--help" | "-h" => help(),
+        other => die(format!("unknown command '{}' (try: vulpes help)", other)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// args
+// ---------------------------------------------------------------------------
+
+struct Args {
+    kv: HashMap<String, String>,
+    pos: Vec<String>,
+}
+
+impl Args {
+    fn parse(v: &[String]) -> Self {
+        let mut kv = HashMap::new();
+        let mut pos = Vec::new();
+        let mut i = 0;
+        while i < v.len() {
+            let a = &v[i];
+            if let Some(key) = a.strip_prefix("--") {
+                if i + 1 < v.len() && !v[i + 1].starts_with("--") {
+                    kv.insert(key.to_string(), v[i + 1].clone());
+                    i += 2;
+                } else {
+                    kv.insert(key.to_string(), "true".to_string());
+                    i += 1;
+                }
+            } else {
+                pos.push(a.clone());
+                i += 1;
+            }
+        }
+        Self { kv, pos }
+    }
+
+    fn get(&self, k: &str) -> Option<&str> {
+        self.kv.get(k).map(|s| s.as_str())
+    }
+
+    fn req(&self, k: &str) -> String {
+        self.get(k).unwrap_or_else(|| die(format!("missing --{}", k))).to_string()
+    }
+
+    fn u(&self, k: &str, d: usize) -> usize {
+        self.get(k).and_then(|s| s.parse().ok()).unwrap_or(d)
+    }
+
+    fn f(&self, k: &str, d: f32) -> f32 {
+        self.get(k).and_then(|s| s.parse().ok()).unwrap_or(d)
+    }
+
+    fn has(&self, k: &str) -> bool {
+        self.kv.contains_key(k)
+    }
+}
+
+fn die(msg: String) -> ! {
+    eprintln!("error: {}", msg);
+    exit(1)
+}
+
+fn help() {
+    println!(
+        r#"VULPES — own tensor engine, own tokenizer, own trainer. GGUF out.
+
+  vulpes tokenizer train --data <txt> --vocab 1024 --out models/ru.vbt
+  vulpes tokenizer encode  --tokenizer models/ru.vbt --text "Привет"
+  vulpes tokenizer decode  --tokenizer models/ru.vbt --ids 12,44,90
+  vulpes train   --data data/ru_chat.txt --tokenizer models/ru.vbt --out models/tiny-ru.vpm
+  vulpes distill --teacher models/teacher.gguf --data data/ru_chat.txt \
+                 --tokenizer models/ru.vbt --out models/tiny-ru.vpm --alpha 0.7
+  vulpes generate --model models/tiny-ru.vpm --tokenizer models/ru.vbt --prompt "Привет"
+  vulpes chat    --model models/tiny-ru.vpm --tokenizer models/ru.vbt
+  vulpes export-gguf --model models/tiny-ru.vpm --tokenizer models/ru.vbt --out models/tiny-ru.gguf
+  vulpes inspect --model models/tiny-ru.gguf
+
+Model shape comes from flags or --config <k=v file>:
+  --dim 256 --layers 4 --heads 8 --kv-heads 4 --ffn 704 --ctx 256
+Training: --steps 600 --batch 8 --lr 3e-3 --warmup 50 --seed 1337 --alpha 0 --temp 2
+Export:   --f32 (default is F16)
+"#
+    );
+}
+
+// ---------------------------------------------------------------------------
+// tokenizer
+// ---------------------------------------------------------------------------
+
+fn tokenizer_cmd(argv: &[String]) {
+    let a = Args::parse(argv);
+    let sub = a.pos.first().cloned().unwrap_or_else(|| die("tokenizer: need train|encode|decode".into()));
+    match sub.as_str() {
+        "train" => {
+            let data = a.req("data");
+            let vocab = a.u("vocab", 1024);
+            let out = a.req("out");
+            let text = std::fs::read_to_string(&data).unwrap_or_else(|e| die(format!("{}: {}", data, e)));
+            eprintln!("training byte-level BPE: vocab={} corpus={} bytes", vocab, text.len());
+            let t0 = Instant::now();
+            let tok = Tokenizer::train(&text, vocab, &[], true);
+            tok.save(Path::new(&out)).unwrap_or_else(|e| die(format!("save {}: {}", out, e)));
+            eprintln!(
+                "vocab {} ({} merges, {} specials) in {:.2}s -> {}",
+                tok.vocab_size(),
+                tok.merges.len(),
+                tok.specials.len(),
+                t0.elapsed().as_secs_f32(),
+                out
+            );
+        }
+        "encode" => {
+            let tok = load_tok(&a.req("tokenizer"));
+            let text = a.req("text");
+            let ids = tok.encode(&text);
+            println!("{}", ids.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","));
+        }
+        "decode" => {
+            let tok = load_tok(&a.req("tokenizer"));
+            let ids: Vec<u32> = a.req("ids").split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            println!("{}", tok.decode(&ids));
+        }
+        "vocab" => {
+            let tok = load_tok(&a.req("tokenizer"));
+            for (i, t) in tok.tokens.iter().enumerate() {
+                let s = String::from_utf8_lossy(t);
+                println!("{}\t{:?}\t{}", i, s, if i < 256 { "byte" } else { "merge" });
+            }
+        }
+        other => die(format!("tokenizer: unknown '{}'", other)),
+    }
+}
+
+fn load_tok(path: &str) -> Tokenizer {
+    Tokenizer::load(Path::new(path)).unwrap_or_else(|e| die(format!("tokenizer {}: {}", path, e)))
+}
+
+// ---------------------------------------------------------------------------
+// model config
+// ---------------------------------------------------------------------------
+
+fn load_kv(path: &str) -> HashMap<String, String> {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| die(format!("config {}: {}", path, e)));
+    let mut m = HashMap::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            m.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+    m
+}
+
+struct CfgSrc<'a> {
+    args: &'a Args,
+    kv: HashMap<String, String>,
+}
+
+impl<'a> CfgSrc<'a> {
+    fn new(args: &'a Args) -> Self {
+        let kv = match args.get("config") {
+            Some(p) => load_kv(p),
+            None => HashMap::new(),
+        };
+        Self { args, kv }
+    }
+
+    fn s(&self, k: &str) -> Option<String> {
+        self.args.get(k).map(|s| s.to_string()).or_else(|| self.kv.get(k).cloned())
+    }
+
+    fn u(&self, k: &str, d: usize) -> usize {
+        self.s(k).and_then(|x| x.parse().ok()).unwrap_or(d)
+    }
+
+    fn f(&self, k: &str, d: f32) -> f32 {
+        self.s(k).and_then(|x| x.parse().ok()).unwrap_or(d)
+    }
+
+    fn b(&self, k: &str, d: bool) -> bool {
+        self.s(k).map(|x| x == "1" || x == "true").unwrap_or(d)
+    }
+
+    fn model(&self, vocab: usize) -> LlamaConfig {
+        let cfg = LlamaConfig {
+            vocab_size: vocab,
+            dim: self.u("dim", 256),
+            n_layers: self.u("layers", 4),
+            n_heads: self.u("heads", 8),
+            n_kv_heads: self.u("kv-heads", self.u("kv_heads", 4)),
+            ffn_dim: self.u("ffn", 704),
+            ctx_len: self.u("ctx", 256),
+            rope_base: self.f("rope-base", self.f("rope_base", 10_000.0)),
+            rms_eps: self.f("eps", 1e-5),
+            tie_embeddings: self.b("tie", true),
+        };
+        if let Err(e) = cfg.validate() {
+            die(format!("bad model config: {}", e));
+        }
+        cfg
+    }
+
+    fn train_cfg(&self, ctx_len: usize) -> TrainConfig {
+        TrainConfig {
+            steps: self.u("steps", 400),
+            batch: self.u("batch", 8),
+            ctx: ctx_len,
+            lr: self.f("lr", 3e-3),
+            min_lr_ratio: self.f("min-lr-ratio", 0.1),
+            warmup: self.u("warmup", 40),
+            weight_decay: self.f("wd", 0.1),
+            grad_clip: self.f("clip", 1.0),
+            log_every: self.u("log-every", 20),
+            seed: self.u("seed", 1337) as u64,
+            distill_alpha: self.f("alpha", 0.0),
+            distill_temp: self.f("temp-distill", self.f("temp", 2.0)),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// train / distill
+// ---------------------------------------------------------------------------
+
+fn load_dataset(a: &Args, tok: &Tokenizer, ctx_len: usize) -> Dataset {
+    let data = a.req("data");
+    let path = Path::new(&data);
+    if a.has("text") {
+        Dataset::load_text(path, tok, ctx_len)
+    } else {
+        Dataset::load_chat(path, tok, ctx_len)
+    }
+    .unwrap_or_else(|e| die(format!("dataset {}: {}", data, e)))
+}
+
+fn train_cmd(argv: &[String]) {
+    let a = Args::parse(argv);
+    let src = CfgSrc::new(&a);
+    let tok = load_tok(&a.req("tokenizer"));
+    let out = a.get("out").unwrap_or("models/tiny-ru.vpm").to_string();
+    let mcfg = src.model(tok.vocab_size());
+    let ds = load_dataset(&a, &tok, mcfg.ctx_len);
+    eprintln!(
+        "data: {} sequences x {} tokens, vocab {}",
+        ds.len(),
+        mcfg.ctx_len,
+        tok.vocab_size()
+    );
+    let mut c = Ctx::new();
+    let mut rng = Rng::new(src.u("seed", 1337) as u64);
+    let model = Llama::init(&mut c, mcfg.clone(), &mut rng);
+    eprintln!(
+        "model: dim={} layers={} heads={}/{} ffn={} ctx={} params={:.2}M",
+        mcfg.dim,
+        mcfg.n_layers,
+        mcfg.n_heads,
+        mcfg.n_kv_heads,
+        mcfg.ffn_dim,
+        mcfg.ctx_len,
+        mcfg.n_params() as f64 / 1e6
+    );
+    let tcfg = src.train_cfg(mcfg.ctx_len);
+    let losses = train(&model, &mut c, &ds, &tcfg, None);
+    model.save(&c, Path::new(&out)).unwrap_or_else(|e| die(format!("save {}: {}", out, e)));
+    let last = losses.last().copied().unwrap_or(f32::NAN);
+    eprintln!("done: final loss {:.4}, saved {}", last, out);
+}
+
+fn distill_cmd(argv: &[String]) {
+    let a = Args::parse(argv);
+    let src = CfgSrc::new(&a);
+    let tok = load_tok(&a.req("tokenizer"));
+    let teacher_path = a.req("teacher");
+    let out = a.get("out").unwrap_or("models/tiny-ru-distilled.vpm").to_string();
+
+    let g = read_gguf(Path::new(&teacher_path))
+        .unwrap_or_else(|e| die(format!("teacher {}: {}", teacher_path, e)));
+    let tcfg = g.config().unwrap_or_else(|e| die(format!("teacher config: {}", e)));
+    if tcfg.vocab_size != tok.vocab_size() {
+        die(format!(
+            "teacher vocab {} != tokenizer vocab {} (student and teacher must share the tokenizer)",
+            tcfg.vocab_size,
+            tok.vocab_size()
+        ));
+    }
+    let tmap = g.tensor_map();
+    let mut tctx = Ctx::new();
+    let tmodel = Llama::from_tensor_map(&mut tctx, tcfg.clone(), &tmap)
+        .unwrap_or_else(|e| die(format!("teacher load: {}", e)));
+    let tn = tctx.len();
+    eprintln!(
+        "teacher: dim={} layers={} heads={}/{} vocab={}",
+        tcfg.dim, tcfg.n_layers, tcfg.n_heads, tcfg.n_kv_heads, tcfg.vocab_size
+    );
+
+    let mcfg = src.model(tok.vocab_size());
+    let ds = load_dataset(&a, &tok, mcfg.ctx_len);
+    let mut c = Ctx::new();
+    let mut rng = Rng::new(src.u("seed", 1337) as u64);
+    let model = if let Some(p) = a.get("student") {
+        let m = Llama::load(&mut c, Path::new(p)).unwrap_or_else(|e| die(format!("student {}: {}", p, e)));
+        if m.cfg.vocab_size != tok.vocab_size() {
+            die("student vocab != tokenizer vocab".into());
+        }
+        eprintln!("student: resumed from {}", p);
+        m
+    } else {
+        let m = Llama::init(&mut c, mcfg.clone(), &mut rng);
+        eprintln!("student: fresh, {:.2}M params", mcfg.n_params() as f64 / 1e6);
+        m
+    };
+    let tcfg_train = src.train_cfg(model.cfg.ctx_len);
+    let alpha = if tcfg_train.distill_alpha > 0.0 { tcfg_train.distill_alpha } else { 0.5 };
+    eprintln!("distillation: alpha={} temp={}", alpha, tcfg_train.distill_temp);
+    let mut teacher = Teacher { model: &tmodel, ctx: &mut tctx, n_params: tn };
+    let losses = train(&model, &mut c, &ds, &tcfg_train, Some(&mut teacher));
+    model.save(&c, Path::new(&out)).unwrap_or_else(|e| die(format!("save {}: {}", out, e)));
+    let last = losses.last().copied().unwrap_or(f32::NAN);
+    eprintln!("done: final loss {:.4}, saved {}", last, out);
+}
+
+// ---------------------------------------------------------------------------
+// inference
+// ---------------------------------------------------------------------------
+
+struct Runner {
+    model: Llama,
+    ctx: Ctx,
+    n_params: usize,
+}
+
+impl Runner {
+    fn load(model_path: &str) -> Self {
+        let mut ctx = Ctx::new();
+        let p = Path::new(model_path);
+        let is_gguf = p.extension().map(|e| e == "gguf").unwrap_or(false);
+        let model = if is_gguf {
+            let g = read_gguf(p).unwrap_or_else(|e| die(format!("{}: {}", model_path, e)));
+            let cfg = g.config().unwrap_or_else(|e| die(format!("{}: {}", model_path, e)));
+            Llama::from_tensor_map(&mut ctx, cfg, &g.tensor_map())
+                .unwrap_or_else(|e| die(format!("{}: {}", model_path, e)))
+        } else {
+            Llama::load(&mut ctx, p).unwrap_or_else(|e| die(format!("{}: {}", model_path, e)))
+        };
+        let n = ctx.len();
+        Self { model, ctx, n_params: n }
+    }
+
+    fn logits(&mut self, tokens: &[u32]) -> Vec<f32> {
+        self.model.logits_last(&mut self.ctx, tokens, self.n_params)
+    }
+}
+
+fn generate_cmd(argv: &[String]) {
+    let a = Args::parse(argv);
+    let tok = load_tok(&a.req("tokenizer"));
+    let mut r = Runner::load(&a.req("model"));
+    let prompt = a.req("prompt");
+    let max_new = a.u("tokens", 120);
+    let temp = a.f("temp", 0.8);
+    let top_k = a.u("top-k", 40);
+    let penalty = a.f("penalty", 1.15);
+
+    let mut ids = if a.has("raw") { tok.encode(&prompt) } else { tok.chat_prompt(&prompt) };
+    print!("{}", prompt);
+    io::stdout().flush().ok();
+    let mut rng = Rng::new(a.u("seed", 42) as u64);
+    let mut printed = 0usize;
+    let mut bytes: Vec<u8> = Vec::new();
+    let ctx_len = r.model.cfg.ctx_len;
+
+    for _ in 0..max_new {
+        let window: &[u32] = if ids.len() > ctx_len { &ids[ids.len() - ctx_len..] } else { &ids[..] };
+        let logits = r.logits(window);
+        let recent = &ids[ids.len().saturating_sub(32)..];
+        let next = sample(&logits, temp, top_k, recent, penalty, &mut rng);
+        if next == tok.eos {
+            break;
+        }
+        ids.push(next);
+        if let Some(t) = tok.tokens.get(next as usize) {
+            bytes.extend_from_slice(t);
+        }
+        flush_utf8(&bytes, &mut printed);
+    }
+    println!();
+    if a.has("ids") {
+        println!("ids: {}", ids.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","));
+    }
+}
+
+/// Print the valid UTF-8 prefix not yet printed.
+fn flush_utf8(bytes: &[u8], printed: &mut usize) {
+    if *printed >= bytes.len() {
+        return;
+    }
+    match std::str::from_utf8(&bytes[*printed..]) {
+        Ok(s) => {
+            print!("{}", s);
+            *printed = bytes.len();
+        }
+        Err(e) => {
+            let valid = e.valid_up_to();
+            if valid > 0 {
+                let s = std::str::from_utf8(&bytes[*printed..*printed + valid]).unwrap();
+                print!("{}", s);
+                *printed += valid;
+            }
+        }
+    }
+    io::stdout().flush().ok();
+}
+
+fn chat_cmd(argv: &[String]) {
+    let a = Args::parse(argv);
+    let tok = load_tok(&a.req("tokenizer"));
+    let mut r = Runner::load(&a.req("model"));
+    let max_new = a.u("tokens", 120);
+    let temp = a.f("temp", 0.8);
+    let top_k = a.u("top-k", 40);
+    let ctx_len = r.model.cfg.ctx_len;
+    let mut rng = Rng::new(a.u("seed", 42) as u64);
+    let stdin = io::stdin();
+    println!("VULPES chat. Ctrl+C to exit.");
+    loop {
+        print!("you> ");
+        io::stdout().flush().ok();
+        let mut line = String::new();
+        if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut ids = tok.chat_prompt(line);
+        print!("bot> ");
+        io::stdout().flush().ok();
+        let mut printed = 0usize;
+        let mut bytes: Vec<u8> = Vec::new();
+        for _ in 0..max_new {
+            let window: &[u32] = if ids.len() > ctx_len { &ids[ids.len() - ctx_len..] } else { &ids[..] };
+            let logits = r.logits(window);
+            let recent = &ids[ids.len().saturating_sub(32)..];
+            let next = sample(&logits, temp, top_k, recent, 1.15, &mut rng);
+            if next == tok.eos {
+                break;
+            }
+            ids.push(next);
+            if let Some(t) = tok.tokens.get(next as usize) {
+                bytes.extend_from_slice(t);
+            }
+            flush_utf8(&bytes, &mut printed);
+        }
+        println!();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// export / inspect
+// ---------------------------------------------------------------------------
+
+fn export_cmd(argv: &[String]) {
+    let a = Args::parse(argv);
+    let tok = load_tok(&a.req("tokenizer"));
+    let model_path = a.req("model");
+    let out = a.req("out");
+    let mut c = Ctx::new();
+    let model = Llama::load(&mut c, Path::new(&model_path))
+        .unwrap_or_else(|e| die(format!("model {}: {}", model_path, e)));
+    if model.cfg.vocab_size != tok.vocab_size() {
+        die(format!(
+            "model vocab {} != tokenizer vocab {}",
+            model.cfg.vocab_size,
+            tok.vocab_size()
+        ));
+    }
+    let f16 = !a.has("f32");
+    let name = a.get("name").unwrap_or("vulpes-tiny-ru").to_string();
+    let meta = llama_meta(&model.cfg, &tok, &name, f16);
+    let tensors = model_tensors(&c, &model);
+    write_gguf(Path::new(&out), &meta, &tensors, f16)
+        .unwrap_or_else(|e| die(format!("write {}: {}", out, e)));
+    let bytes = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+    eprintln!(
+        "exported {} ({} tensors, {:.2} MB, {})",
+        out,
+        tensors.len(),
+        bytes as f64 / 1e6,
+        if f16 { "F16" } else { "F32" }
+    );
+}
+
+fn inspect_cmd(argv: &[String]) {
+    let a = Args::parse(argv);
+    let path = a.req("model");
+    let p = PathBuf::from(&path);
+    if p.extension().map(|e| e == "gguf").unwrap_or(false) {
+        let g = read_gguf(&p).unwrap_or_else(|e| die(format!("{}: {}", path, e)));
+        println!("GGUF {}", path);
+        for k in [
+            "general.architecture",
+            "general.name",
+            "llama.context_length",
+            "llama.embedding_length",
+            "llama.block_count",
+            "llama.attention.head_count",
+            "llama.attention.head_count_kv",
+            "llama.feed_forward_length",
+            "llama.rope.freq_base",
+        ] {
+            match g.meta.get(k) {
+                Some(MetaValue::Str(s)) => println!("  {} = {}", k, s),
+                Some(MetaValue::U32(v)) => println!("  {} = {}", k, v),
+                Some(MetaValue::F32(v)) => println!("  {} = {}", k, v),
+                _ => {}
+            }
+        }
+        let n_tok = match g.meta.get("tokenizer.ggml.tokens") {
+            Some(MetaValue::ArrStr(v)) => v.len(),
+            _ => 0,
+        };
+        let total: usize = g.tensors.iter().map(|t| t.data.len()).sum();
+        println!("  tensors = {}  params = {:.2}M  vocab = {}", g.tensors.len(), total as f64 / 1e6, n_tok);
+        for t in g.tensors.iter().take(6) {
+            println!("    {:<28} {:?}", t.name, t.dims);
+        }
+    } else {
+        let mut c = Ctx::new();
+        let m = Llama::load(&mut c, &p).unwrap_or_else(|e| die(format!("{}: {}", path, e)));
+        println!("VULPES checkpoint {}", path);
+        println!("  vocab = {}", m.cfg.vocab_size);
+        println!("  dim = {}  layers = {}  heads = {}/{}  ffn = {}", m.cfg.dim, m.cfg.n_layers, m.cfg.n_heads, m.cfg.n_kv_heads, m.cfg.ffn_dim);
+        println!("  ctx = {}  rope_base = {}  eps = {}", m.cfg.ctx_len, m.cfg.rope_base, m.cfg.rms_eps);
+        println!("  tie_embeddings = {}", m.cfg.tie_embeddings);
+        println!("  params = {:.2}M", m.cfg.n_params() as f64 / 1e6);
+        println!("  tensors = {}", m.param_list().len());
+    }
+}

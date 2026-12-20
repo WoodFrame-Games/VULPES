@@ -1,0 +1,6 @@
+/target
+/models/*.vpm
+/models/*.vbt
+/models/*.gguf
+/models/teacher/
+*.log

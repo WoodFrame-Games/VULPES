@@ -1,0 +1,17 @@
+[package]
+name = "vulpes-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vulpes"
+path = "src/main.rs"
+
+[dependencies]
+vulpes-core = { path = "../vulpes-core" }
+vulpes-tokenizer = { path = "../vulpes-tokenizer" }
+vulpes-nn = { path = "../vulpes-nn" }
+vulpes-gguf = { path = "../vulpes-gguf" }
+vulpes-data = { path = "../vulpes-data" }
+vulpes-train = { path = "../vulpes-train" }

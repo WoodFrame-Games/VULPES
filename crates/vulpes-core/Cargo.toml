@@ -1,0 +1,11 @@
+[package]
+name = "vulpes-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# C + x86-64 assembly GEMMs (csrc/, asm/); needs clang/gcc + ar.
+native-kernels = []
+
+[dependencies]
