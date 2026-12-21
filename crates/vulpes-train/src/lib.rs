@@ -322,6 +322,7 @@ pub fn train(
     let mut lrs = Vec::with_capacity(cfg.steps.saturating_sub(start_step));
     let mut val_losses: Vec<(usize, f32)> = Vec::new();
     let mut interrupted = false;
+    let mut total_tokens = 0usize;
     let start = Instant::now();
     let v = model.cfg.vocab_size;
     let auto_workers = vulpes_core::pool::pool().size().min(cfg.batch.max(1));
@@ -425,12 +426,14 @@ pub fn train(
         }
         opt.step(ctx, &params, lr);
         losses.push(step_loss / cfg.batch as f32);
+        total_tokens += tok_count;
 
         if cfg.log_every > 0 && (step + 1) % cfg.log_every == 0 {
             let recent = &losses[losses.len().saturating_sub(cfg.log_every)..];
             let avg: f32 = recent.iter().sum::<f32>() / recent.len() as f32;
             let elapsed = start.elapsed().as_secs_f32();
-            let tps = (step + 1) as f32 * tok_count as f32 / elapsed.max(1e-6);
+            // Tokens of this invocation only (correct after --resume too).
+            let tps = total_tokens as f32 / elapsed.max(1e-6);
             eprintln!(
                 "step {:>5}/{}  loss {:.4}  ppl {:.1}  lr {:.2e}  {:.0} tok/s  {:.1}s",
                 step + 1,

@@ -74,6 +74,23 @@ vulpes export-gguf --model models/stories-student.vpm --tokenizer models/stories
 - `llama-cli` грузит Q4_K и продолжает историю («One day, he was very curious and didn't very nervous…»).
 - Minerva `analyze`: `llama, Q4_K_M, params=4196608, layers=4, context_length=384`.
 
+## Продолжение обучения (фон)
+
+После доработки resume ученик продолжен с шага 650 до 2000 (тот же корпус, val из 40 историй):
+
+```
+vulpes train --resume models\stories-student.vpm --config configs\distill-stories.kv \
+  --data models\teacher_train.txt --tokenizer models\stories.vbt --val-data models\teacher_val.txt \
+  --steps 2000 --lr 1.5e-3 --save-every 100 --eval-every 100 --log-every 50 \
+  --log models\stories_cont.csv --out models\stories-student.vpm
+```
+
+- старый `VULPESO1`-optimizer (шаг 650) загружен, расписание и RNG перезапущены; с первого
+  чекпоинта (шаг 700) `.opt` пишется уже в `VULPESO2` (m/v/t + sched_step + RNG);
+- чекпоинт каждые 100 шагов (`stories-student.vpm` + `.opt`), так что обрыв стоит ≤ 100 шагов;
+- val loss: 3.9041 (700) → 3.8513 (800) → 3.8027 (1100), train loss 2.56 (1100);
+- при конкуренции за CPU ~4–10 тыс. tok/s (процесс живёт в фоне, PID в `models\train.pid`).
+
 ## Выводы
 
 1. Пайплайн Minerva → VULPES → GGUF работает целиком: генератор учителя → корпус → токенизатор →
