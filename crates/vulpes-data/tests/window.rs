@@ -66,3 +66,18 @@ fn load_ids_maps_file() {
     assert!(Dataset::load_ids(&bad, 16).is_err());
     let _ = std::fs::remove_file(&bad);
 }
+#[test]
+fn fingerprint_is_stable_and_mask_sensitive() {
+    let tokens: Vec<u32> = (0..64).collect();
+    let a = Dataset::from_tokens(&tokens, 8);
+    let b = Dataset::from_tokens(&tokens, 8);
+    assert_eq!(a.fingerprint(), b.fingerprint());
+    let masks: Vec<u8> = (0..64).map(|i| if i % 2 == 0 { 0 } else { 1 }).collect();
+    let c = Dataset::from_tokens_masked(&tokens, &masks, 8);
+    assert_ne!(a.fingerprint(), c.fingerprint());
+    let mut other = tokens.clone();
+    other[10] = 999;
+    assert_ne!(a.fingerprint(), Dataset::from_tokens(&other, 8).fingerprint());
+    // needed because `a` is moved in the expression above
+    let _ = &a;
+}

@@ -106,7 +106,7 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8080/v1/chat/completions -C
 
 Большие корпуса: `vulpes tokenizer encode-file --tokenizer models\ru.vbt --input corpus.txt --output corpus.ids` (u32 LE, ~18 МБ/с), затем `vulpes train --tokens corpus.ids ...` — корпус грузится сразу как плоский `Vec<u32>` (4 байта/токен), окна нарезаются срезами при сэмплировании, без копий (обычный LM-лосс, без SFT-маски и специальных токенов).
 
-Оценка на отложенном наборе: `vulpes eval --model models\tiny-ru.vpm --tokenizer models\ru.vbt --val-data data\ru_val.txt [--ctx N]` — val loss, perplexity, число последовательностей и tok/s (работает и с `.gguf`). Замер скорости инференса: `vulpes bench --model ... --tokenizer ... [--tokens 64]` (prefill на длинах 16..1024 и decode tok/s). `vulpes inspect --model m.vpm` показывает метаданные обучения (шаги, loss, seed, lr, токенизатор, val_loss, …).
+Оценка на отложенном наборе: `vulpes eval --model models\tiny-ru.vpm --tokenizer models\ru.vbt --val-data data\ru_val.txt [--ctx N]` — val loss, perplexity, число последовательностей и tok/s (работает и с `.gguf`). Пробы качества генерацией: `vulpes eval --model ... --tokenizer ... --probe data\eval_probes.txt [--tokens 48] [--temp 0.2]` — по каждой паре `Q:/K:` генерирует ответ и проверяет вхождение ключевых слов (сейчас `tiny-ru`: **6/8**, 75%; промахи — «Что такое VULPES?» и «столица России»). Замер скорости инференса: `vulpes bench --model ... --tokenizer ... [--tokens 64]` (prefill на длинах 16..1024 и decode tok/s). `vulpes inspect --model m.vpm` показывает метаданные обучения (шаги, loss, seed, lr, токенизатор и его хэш, `data_fingerprint` датасета, val_loss, …).
 При заполнении `ctx_len` генерация и чат не останавливаются: половина окна отбрасывается, KV-кэш перебазируется (RoPE-поворот на `-drop`), история чата сдвигается вместе с ним.
 
 ### Дистилляция
@@ -172,7 +172,8 @@ cargo test -p vulpes-core --release --features native-kernels
 - `vulpes-core/tests/rope.rs` — кэш RoPE-таблиц против прямой формулы sin/cos, рост таблицы, поворот на −drop == RoPE на `p−drop`
 - `vulpes-nn/tests/sampler.rs` — mirostat v2: доминирующий токен побеждает, mu конечна; temp 0 — жадный
 - `vulpes-nn/tests/checkpoint.rs` — чекпоинт v2: метаданные и веса переживают save/load, пустые метаданные, обычный `load`
-- `vulpes-data/tests/window.rs` — плоские окна-срезы, маска выровнена по target, disable_mask, короткий корпус, `load_ids` через mmap (чтение окна, битый размер файла)
+- `vulpes-data/tests/window.rs` — плоские окна-срезы, маска выровнена по target, disable_mask, короткий корпус, `load_ids` через mmap, стабильность `fingerprint()` и чувствительность к маске/токенам
+- `vulpes-cli` unit-тест — разбор файла проб `Q:/K:`
 - `vulpes-train/tests/parallel_batch.rs` — обучение с 3 воркерами совпадает с последовательным (loss и веса)
 - `vulpes-tokenizer/tests/bpe_equiv.rs` — инкрементальный BPE-тренер даёт байт-в-байт тот же словарь и список merge, что наивный (на `data/ru_chat.txt` и синтетике)
 - `vulpes-nn/tests/kv_cache.rs` — префилл длиннее `ATTN_CHUNK` (300 токенов) и хвост после него совпадают с полным forward; `shift` окна
@@ -202,7 +203,9 @@ cargo test -p vulpes-core --release --features native-kernels
 - Mirostat v2 и JSON-грамматика доступны в CLI (`--mirostat 2`, `--grammar json|json-object`) и в HTTP-сервере (`"mirostat": 2, "tau", "eta"`, `"grammar"`); грамматика только JSON, без произвольных CFG
 - Кэш RoPE-таблиц растёт геометрически до максимально использованной позиции; для очень длинных контекстов (32K+) таблица занимает ~16 МБ на `(base, head_dim)`
 - Экспорт: F32/F16/Q8_0/Q4_0/Q4_K/Q6_K; K-кванты пишутся для тензоров с длиной строки, кратной 256 (иначе F16), нормы всегда F32; квантователи Q4_K/Q6_K — собственная реализация (не побитово как в llama-quantize), де-квант совпадает с эталоном бит-в-бит; `gemm_tn` в native-режиме однопоточный
-- Чекпоинт v2: метаданные (шаги, loss, seed, lr, токенизатор, val_loss и т.п.) — свободный набор пар key/value, который пишет CLI; `load` читает и v1, и v2; метаданные не влияют на загрузку весов
+- Чекпоинт v2: метаданные (шаги, loss, seed, lr, токенизатор и `tokenizer_hash`, `data_fingerprint` датасета, val_loss и т.п.) — свободный набор пар key/value, который пишет CLI; `load` читает и v1, и v2; метаданные не влияют на загрузку весов
+- Пробы качества (`--probe`) — эвристика по ключевым словам, не бенчмарк интеллекта; `tiny-ru` на 8 пробах даёт 6/8
+- Остаточная детерминированность: `data_fingerprint` (FNV-1a 64 по токенам и маске) и `tokenizer_hash` (FNV файла токенизатора) позволяют сверить данные, но не заменяют хэш криптостойкий
 - Resume в `train` продолжает LR-расписание с нуля (warmup и steps — параметры нового запуска), состояние AdamW (m, v, шаг) сохраняется в `<out>.opt` и подхватывается автоматически
 - GGUF-файл читается потоково (`File` + `seek` на тензор), целиком в память не грузится; пик RAM при загрузке учителя ≈ f32-веса (раньше ≈ 3×: файл + f32 + клон)
 - HTTP-сервер: поток на соединение без ограничения их числа, без системного токена в словаре; при одновременных запросах пул GEMM отдаёт воркеры одному вызывающему, остальные считают чанки инлайн (корректно, но без внутреннего параллелизма)

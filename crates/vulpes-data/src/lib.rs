@@ -192,6 +192,30 @@ impl Dataset {
         (input, target, mask)
     }
 
+    /// FNV-1a 64 over the token stream and masks: stable fingerprint for run metadata.
+    pub fn fingerprint(&self) -> u64 {
+        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+        let mut h = FNV_OFFSET;
+        let mut mix = |b: u8| {
+            h ^= b as u64;
+            h = h.wrapping_mul(FNV_PRIME);
+        };
+        let toks = self.tokens.as_slice();
+        for &t in toks {
+            for b in t.to_le_bytes() {
+                mix(b);
+            }
+        }
+        for &m in &self.masks {
+            mix(m);
+        }
+        for b in (toks.len() as u64).to_le_bytes() {
+            mix(b);
+        }
+        h
+    }
+
     /// Returns (input, target, target_mask) per sampled sequence.
     pub fn sample(&self, rng: &mut Rng, batch: usize) -> Vec<(Vec<u32>, Vec<u32>, Vec<u8>)> {
         let mut out = Vec::with_capacity(batch);

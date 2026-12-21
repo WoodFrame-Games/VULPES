@@ -346,6 +346,17 @@ fn load_val_dataset(a: &Args, tok: &Tokenizer, ctx_len: usize, mask_prompt: bool
     Some(ds)
 }
 
+/// FNV-1a 64 of a file (tokenizer fingerprint for run metadata).
+fn fnv1a_file(path: &str) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in &bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Some(format!("{:016x}", h))
+}
+
 fn write_train_log(path: &str, rep: &TrainReport) {
     let mut s = String::from("step,loss,lr,val_loss\n");
     let mut vi = 0usize;
@@ -432,8 +443,10 @@ fn train_cmd(argv: &[String]) {
         ("ctx".into(), ctx_len.to_string()),
         ("workers".into(), tcfg.workers.to_string()),
         ("tokenizer".into(), a.req("tokenizer")),
+        ("tokenizer_hash".into(), fnv1a_file(&a.req("tokenizer")).unwrap_or_default()),
         ("vocab".into(), tok.vocab_size().to_string()),
         ("data".into(), a.get("tokens").or_else(|| a.get("data")).unwrap_or("").to_string()),
+        ("data_fingerprint".into(), format!("{:016x}", ds.fingerprint())),
         ("mask_prompt".into(), src.mask_prompt().to_string()),
     ];
     if let Some(r) = a.get("resume") {
@@ -524,8 +537,10 @@ fn distill_cmd(argv: &[String]) {
         ("temp_distill".into(), tcfg_train.distill_temp.to_string()),
         ("teacher".into(), teacher_path.clone()),
         ("tokenizer".into(), a.req("tokenizer")),
+        ("tokenizer_hash".into(), fnv1a_file(&a.req("tokenizer")).unwrap_or_default()),
         ("vocab".into(), tok.vocab_size().to_string()),
         ("data".into(), a.get("tokens").or_else(|| a.get("data")).unwrap_or("").to_string()),
+        ("data_fingerprint".into(), format!("{:016x}", ds.fingerprint())),
     ];
     if let Some(p) = a.get("student") {
         meta.push(("resumed_from".into(), p.to_string()));
@@ -603,6 +618,7 @@ fn generate_cached(
     sampler: &mut Sampler,
     grammar: &mut Option<JsonGrammar>,
     rng: &mut Rng,
+    emit: bool,
 ) -> Vec<u32> {
     let v = r.model.cfg.vocab_size;
     let ctx_len = r.model.cfg.ctx_len;
@@ -646,7 +662,9 @@ fn generate_cached(
         if let Some(t) = tok.tokens.get(next as usize) {
             bytes.extend_from_slice(t);
         }
-        flush_utf8(&bytes, &mut printed);
+        if emit {
+            flush_utf8(&bytes, &mut printed);
+        }
         // Sliding window: when the context is full, drop the older half and rebase the cache.
         if cache.len + 1 > ctx_len {
             let drop = (ctx_len / 2).max(1).min(cache.len);
@@ -707,7 +725,7 @@ fn generate_cmd(argv: &[String]) {
     print!("{}", prompt);
     io::stdout().flush().ok();
     let mut rng = Rng::new(a.u("seed", 42) as u64);
-    generate_cached(&mut r, &tok, &mut cache, prefill, &mut history, max_new, &mut sampler, &mut grammar, &mut rng);
+    generate_cached(&mut r, &tok, &mut cache, prefill, &mut history, max_new, &mut sampler, &mut grammar, &mut rng, true);
     println!();
     if a.has("ids") {
         println!("ids: {}", history.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","));
@@ -775,7 +793,7 @@ fn chat_cmd(argv: &[String]) {
         print!("bot> ");
         io::stdout().flush().ok();
         let mut grammar = grammar_from_args(&a);
-        generate_cached(&mut r, &tok, &mut cache, &turn, &mut history, max_new, &mut sampler, &mut grammar, &mut rng);
+        generate_cached(&mut r, &tok, &mut cache, &turn, &mut history, max_new, &mut sampler, &mut grammar, &mut rng, true);
         // Record the turn boundary in the cache so the next turn continues cleanly.
         if cache.len + 1 > ctx_len {
             let drop = (ctx_len / 2).max(1).min(cache.len);
@@ -791,11 +809,83 @@ fn chat_cmd(argv: &[String]) {
     }
 }
 
+/// Parse a probe file: pairs of lines `Q: question` / `K: keyword1, keyword2, ...`.
+fn parse_probes(text: &str) -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
+    let mut pending_q: Option<String> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(q) = line.strip_prefix("Q:") {
+            pending_q = Some(q.trim().to_string());
+        } else if let Some(k) = line.strip_prefix("K:") {
+            if let Some(q) = pending_q.take() {
+                let keys: Vec<String> = k
+                    .split(',')
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                out.push((q, keys));
+            }
+        }
+    }
+    out
+}
+
+/// Generation-based quality probe: a hit if any keyword is a substring of the answer.
+fn run_probes(r: &mut Runner, tok: &Tokenizer, path: &str, max_new: usize, temp: f32, seed: u64) -> (usize, usize) {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| die(format!("probe {}: {}", path, e)));
+    let probes = parse_probes(&text);
+    if probes.is_empty() {
+        die(format!("probe {}: no Q:/K: pairs", path));
+    }
+    let ctx_len = r.model.cfg.ctx_len;
+    let mut hits = 0usize;
+    for (q, keys) in &probes {
+        let prompt_ids = tok.chat_prompt(q);
+        let mut cache = KvCache::new(&r.model.cfg);
+        let mut history: Vec<u32> = Vec::new();
+        let prefill: &[u32] = if prompt_ids.len() > ctx_len {
+            &prompt_ids[prompt_ids.len() - ctx_len..]
+        } else {
+            &prompt_ids[..]
+        };
+        let mut rng = Rng::new(seed);
+        let opts = SampleOpts { temp, top_k: 40, top_p: 0.95, min_p: 0.0, penalty: 1.15 };
+        let mut sampler = Sampler::new(opts);
+        let mut grammar = None;
+        let gen = generate_cached(r, tok, &mut cache, prefill, &mut history, max_new, &mut sampler, &mut grammar, &mut rng, false);
+        let ans = tok.decode_visible(&gen);
+        let low = ans.to_lowercase();
+        let hit = keys.iter().any(|k| low.contains(k.as_str()));
+        if hit {
+            hits += 1;
+        }
+        let shown: String = ans.replace('\n', " ").chars().take(70).collect();
+        println!(
+            "[{}] {} => {}  (keys: {})",
+            if hit { "hit " } else { "miss" },
+            q,
+            shown,
+            keys.join(", ")
+        );
+    }
+    let total = probes.len();
+    println!("probes: {}/{} hit ({:.0}%)", hits, total, 100.0 * hits as f32 / total as f32);
+    (hits, total)
+}
+
 fn eval_cmd(argv: &[String]) {
     let a = Args::parse(argv);
     let src = CfgSrc::new(&a);
     let tok = load_tok(&a.req("tokenizer"));
     let mut r = Runner::load(&a.req("model"));
+    if let Some(pp) = a.get("probe") {
+        run_probes(&mut r, &tok, pp, a.u("tokens", 48), a.f("temp", 0.2), a.u("seed", 42) as u64);
+        return;
+    }
     let ctx_len = a.u("ctx", r.model.cfg.ctx_len).min(r.model.cfg.ctx_len);
     let ds = if let Some(tp) = a.get("tokens") {
         Dataset::load_ids(Path::new(tp), ctx_len).unwrap_or_else(|e| die(format!("tokens {}: {}", tp, e)))
@@ -1049,5 +1139,21 @@ fn inspect_cmd(argv: &[String]) {
                 println!("    {} = {}", k, v);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::parse_probes;
+
+    #[test]
+    fn parses_probe_pairs() {
+        let text = "# comment\nQ: Привет!\nK: привет, здравствуй\n\nQ: Столица?\nK: Москва\nK: игнор без вопроса\nQ: Без ключей\n";
+        let p = parse_probes(text);
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].0, "Привет!");
+        assert_eq!(p[0].1, vec!["привет".to_string(), "здравствуй".to_string()]);
+        assert_eq!(p[1].0, "Столица?");
+        assert_eq!(p[1].1, vec!["москва".to_string()]);
     }
 }

@@ -330,6 +330,13 @@ CLI пишет: mode, steps, final_loss, seconds, seed, lr, batch, ctx, workers,
 mask_prompt, val_loss/val_step, resumed_from (и teacher/alpha/temp_distill для дистилляции).
 `vulpes inspect` печатает этот блок.
 
+`vulpes eval --probe data/eval_probes.txt`: файл проб — пары строк `Q: вопрос` / `K: ключ1, ключ2`;
+для каждой пробы ответ генерируется тем же `generate_cached` (emit=false, свежий KV-кэш, chat-шаблон,
+`--tokens`, `--temp`, `--seed`) и засчитывается, если хотя бы один ключ входит в ответ без учёта
+регистра. Печатается `[hit]/[miss]` по пробе и итог `hits/total`. Это грубая эвристика, но она ловит
+регрессии генерации, которые val loss не видит. `Dataset::fingerprint()` — FNV-1a 64 по токенам
+(LE-байты), маске и длине; CLI пишет `data_fingerprint` и `tokenizer_hash` в метаданные `.vpm` v2.
+
 `vulpes bench --model ... --tokenizer ... [--tokens N]`: префилл фиксированных длин 16..1024
 (минимум из 3–5 прогонов, `KvCache::new` + `forward_cached`) и декод N жадных шагов с KV-кэшем
 (без ранней остановки по EOS) — числа tok/s для префилла и по-токенного декода.
