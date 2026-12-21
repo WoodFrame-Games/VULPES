@@ -265,7 +265,13 @@ impl Llama {
                 put_f32(&mut buf, *v);
             }
         }
-        fs::write(path, buf)
+        // Atomic replace: write a temp file next to the target, then rename over it.
+        let tmp = path.with_extension(format!(
+            "{}tmp",
+            path.extension().and_then(|e| e.to_str()).map(|e| format!("{}.", e)).unwrap_or_default()
+        ));
+        fs::write(&tmp, &buf)?;
+        fs::rename(&tmp, path)
     }
 
     pub fn load(ctx: &mut Ctx, path: &Path) -> io::Result<Self> {

@@ -66,4 +66,19 @@ impl Rng {
         }
         (self.next_u64() % n as u64) as usize
     }
+
+    /// Internal xoshiro state, for saving in a training checkpoint.
+    pub fn state(&self) -> [u64; 4] {
+        self.s
+    }
+
+    /// Restore from a saved state; an all-zero state would be degenerate, so it
+    /// falls back to `seed`.
+    pub fn from_state(s: [u64; 4], seed: u64) -> Self {
+        if s == [0; 4] {
+            Self::new(seed)
+        } else {
+            Self { s }
+        }
+    }
 }

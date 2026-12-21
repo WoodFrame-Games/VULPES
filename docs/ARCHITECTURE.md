@@ -322,6 +322,20 @@ causal_softmax → matmul` в `Llama::forward`:
 `Gguf::into_tensor_map` перемещает тензоры вместо клонирования: при загрузке учителя или GGUF-модели
 для инференса пик RAM уменьшается почти вдвое (раньше `tensor_map()` копировал все f32-данные).
 
+## Прерывание и точное продолжение обучения
+
+- `VULPESO2` (`<out>.opt`): magic, `t` AdamW (u32), `sched_step` (u64), RNG `[u64;4]`, затем m/v.
+  `load_state` читает и `VULPESO1` (без позиции расписания/RNG → `Ok(None)`).
+- `cfg.steps` — абсолютная цель: при resume цикл идёт `sched_step..steps`, `lr_at(step)` и
+  `Rng::from_state` восстанавливают расписание и поток батчей; `workers=1` даёт побитово тот же
+  результат, что непрерывный прогон (тест `crates/vulpes-train/tests/resume.rs`).
+- `--save-every N` вызывает колбэк `CheckpointFn(step, &Llama, &Ctx, &AdamW, &Rng)`; CLI в нём пишет
+  `.vpm` (атомарно: temp + rename) и `.opt`.
+- Ctrl+C: `SetConsoleCtrlHandler` в CLI; первый сигнал → `vulpes_core::stop::request_stop()`, цикл
+  достраивает шаг, сохраняет состояние и выходит с `TrainReport::interrupted = true`; второй сигнал —
+  стандартное завершение процесса.
+- `distill` использует те же opt-файлы (`--student m.vpm` + `m.vpm.opt`).
+
 ## Чекпоинт v2 и `vulpes bench`
 
 `.vpm` v2: `VULPESM1`, версия 2, конфиг, `n_meta`, пары строк `key/value`, затем тензоры как в v1.

@@ -21,6 +21,8 @@ pub struct TrainConfig {
     pub grad_clip: f32,
     pub log_every: usize,
     pub eval_every: usize,
+    /// Save model+optimizer via the checkpoint callback every N steps (0 = only at the end).
+    pub save_every: usize,
     /// Batch worker threads: 0 = auto (available pool threads, capped by batch), 1 = sequential.
     pub workers: usize,
     pub seed: u64,
@@ -41,6 +43,7 @@ impl Default for TrainConfig {
             grad_clip: 1.0,
             log_every: 20,
             eval_every: 50,
+            save_every: 0,
             workers: 0,
             seed: 1337,
             distill_alpha: 0.0,
@@ -92,11 +95,16 @@ impl AdamW {
         }
     }
 
-    /// Binary optimizer state: "VULPESO1", step counter, then (m, v) per parameter.
-    pub fn save(&self, path: &Path) -> io::Result<()> {
-        let mut b: Vec<u8> = Vec::with_capacity(16 + self.m.iter().map(|x| x.len() * 8 + 4).sum::<usize>());
-        b.extend_from_slice(b"VULPESO1");
+    /// Extra state stored with the optimizer: LR-schedule position and RNG state,
+    /// so a resumed run continues exactly where the previous one stopped.
+    pub fn save_state(&self, path: &Path, run: &RunState) -> io::Result<()> {
+        let mut b: Vec<u8> = Vec::with_capacity(64 + self.m.iter().map(|x| x.len() * 8 + 4).sum::<usize>());
+        b.extend_from_slice(b"VULPESO2");
         b.extend_from_slice(&self.t.to_le_bytes());
+        b.extend_from_slice(&(run.sched_step as u64).to_le_bytes());
+        for x in run.rng {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
         b.extend_from_slice(&(self.m.len() as u32).to_le_bytes());
         for (mi, vi) in self.m.iter().zip(self.v.iter()) {
             b.extend_from_slice(&(mi.len() as u32).to_le_bytes());
@@ -112,21 +120,40 @@ impl AdamW {
                 fs::create_dir_all(dir)?;
             }
         }
-        fs::write(path, b)
+        atomic_write(path, &b)
     }
 
-    pub fn load(&mut self, path: &Path) -> io::Result<()> {
+    /// Loads optimizer (m, v, t) and, for VULPESO2, the run state (sched_step, rng).
+    /// Returns `Ok(None)` for legacy VULPESO1 files that carry no run state.
+    pub fn load_state(&mut self, path: &Path) -> io::Result<Option<RunState>> {
         let b = fs::read(path)?;
         let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_string());
-        if b.len() < 16 || &b[..8] != b"VULPESO1" {
-            return Err(bad("not a VULPESO1 optimizer state"));
+        if b.len() < 16 {
+            return Err(bad("optimizer state too short"));
         }
+        let (mut p, mut run) = if &b[..8] == b"VULPESO2" {
+            if b.len() < 56 {
+                return Err(bad("truncated VULPESO2 optimizer state"));
+            }
+            let sched_step =
+                u64::from_le_bytes([b[12], b[13], b[14], b[15], b[16], b[17], b[18], b[19]]) as usize;
+            let mut rng = [0u64; 4];
+            for (i, r) in rng.iter_mut().enumerate() {
+                let o = 20 + i * 8;
+                *r = u64::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7]]);
+            }
+            (52usize, Some(RunState { sched_step, rng }))
+        } else if &b[..8] == b"VULPESO1" {
+            (12usize, None)
+        } else {
+            return Err(bad("not a VULPES optimizer state"));
+        };
         let t = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
-        let n = u32::from_le_bytes([b[12], b[13], b[14], b[15]]) as usize;
+        let n = u32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]) as usize;
+        p += 4;
         if n != self.m.len() {
             return Err(bad("optimizer state parameter count mismatch"));
         }
-        let mut p = 16usize;
         for k in 0..n {
             if p + 4 > b.len() {
                 return Err(bad("truncated optimizer state"));
@@ -146,8 +173,32 @@ impl AdamW {
             }
         }
         self.t = t;
-        Ok(())
+        if let Some(r) = run.as_mut() {
+            if r.sched_step == 0 {
+                r.sched_step = t as usize;
+            }
+        }
+        Ok(run)
     }
+}
+
+/// Position of the run outside the optimizer itself.
+#[derive(Clone, Copy, Debug)]
+pub struct RunState {
+    /// Global step reached (0..steps); drives the LR schedule on resume.
+    pub sched_step: usize,
+    /// xoshiro256** state of the batch-sampling RNG.
+    pub rng: [u64; 4],
+}
+
+/// Write to `path.tmp` then rename over `path` (atomic replace on Windows/POSIX).
+fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension(format!(
+        "{}tmp",
+        path.extension().and_then(|e| e.to_str()).map(|e| format!("{}.", e)).unwrap_or_default()
+    ));
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)
 }
 
 /// What a training run produced, for logging.
@@ -157,6 +208,12 @@ pub struct TrainReport {
     /// (step, mean loss) at evaluation points.
     pub val: Vec<(usize, f32)>,
     pub seconds: f32,
+    /// First global step executed by this invocation.
+    pub start_step: usize,
+    /// Global step after the last executed step.
+    pub end_step: usize,
+    /// True if stopped early by `stop::request_stop()` (Ctrl+C).
+    pub interrupted: bool,
 }
 
 /// Mean loss over the whole dataset without gradients (validation/perplexity).
@@ -210,9 +267,14 @@ fn lr_at(step: usize, cfg: &TrainConfig) -> f32 {
     lo + 0.5 * (cfg.lr - lo) * (1.0 + (std::f32::consts::PI * p).cos())
 }
 
-/// Trains in place. Returns per-step losses (before the optimizer step), learning
-/// rates, validation losses and elapsed time. Optional AdamW state is loaded from
-/// `opt_in` and saved to `opt_out` so a run can be resumed exactly.
+/// Callback invoked at periodic checkpoints with the current step (global).
+pub type CheckpointFn<'a> = &'a mut dyn FnMut(usize, &Llama, &Ctx, &AdamW, &Rng);
+
+/// Trains in place. `cfg.steps` is the ABSOLUTE target step: when resuming from a
+/// VULPESO2 optimizer state, training continues from its `sched_step` to `cfg.steps`
+/// with the same LR schedule and RNG stream, so an interrupted run continues exactly
+/// as if it had never stopped. Ctrl+C (`vulpes_core::stop`) ends the loop after the
+/// current step; state is saved and `TrainReport::interrupted` is set.
 pub fn train(
     model: &Llama,
     ctx: &mut Ctx,
@@ -222,26 +284,50 @@ pub fn train(
     val: Option<&Dataset>,
     opt_in: Option<&Path>,
     opt_out: Option<&Path>,
+    mut ckpt: Option<CheckpointFn>,
 ) -> TrainReport {
+    vulpes_core::stop::clear_stop();
     let params = model.param_ids();
     let n_params = params.len();
     let mut opt = AdamW::new(ctx, &params, cfg.weight_decay);
+    let mut start_step = 0usize;
+    let mut rng = Rng::new(cfg.seed);
     if let Some(p) = opt_in {
-        match opt.load(p) {
-            Ok(()) => eprintln!("optimizer state loaded from {} (step {})", p.display(), opt.t),
+        match opt.load_state(p) {
+            Ok(Some(st)) => {
+                start_step = st.sched_step.min(cfg.steps);
+                rng = Rng::from_state(st.rng, cfg.seed);
+                eprintln!(
+                    "resume: optimizer {} step {}, schedule step {}, rng restored",
+                    p.display(),
+                    opt.t,
+                    start_step
+                );
+            }
+            Ok(None) => {
+                start_step = (opt.t as usize).min(cfg.steps);
+                eprintln!(
+                    "resume: legacy optimizer state {} (step {}), LR schedule and RNG restart",
+                    p.display(),
+                    opt.t
+                );
+            }
             Err(e) => eprintln!("warning: optimizer state {}: {}", p.display(), e),
         }
     }
-    let mut rng = Rng::new(cfg.seed);
-    let mut losses = Vec::with_capacity(cfg.steps);
-    let mut lrs = Vec::with_capacity(cfg.steps);
+    if start_step >= cfg.steps {
+        eprintln!("note: already at step {}/{} — nothing to train", start_step, cfg.steps);
+    }
+    let mut losses = Vec::with_capacity(cfg.steps.saturating_sub(start_step));
+    let mut lrs = Vec::with_capacity(cfg.steps.saturating_sub(start_step));
     let mut val_losses: Vec<(usize, f32)> = Vec::new();
+    let mut interrupted = false;
     let start = Instant::now();
     let v = model.cfg.vocab_size;
     let auto_workers = vulpes_core::pool::pool().size().min(cfg.batch.max(1));
     let workers = if cfg.workers == 0 { auto_workers } else { cfg.workers }.clamp(1, cfg.batch.max(1));
 
-    for step in 0..cfg.steps {
+    for step in start_step..cfg.steps {
         let lr = lr_at(step, cfg);
         lrs.push(lr);
         let batch = data.sample(&mut rng, cfg.batch);
@@ -363,11 +449,35 @@ pub fn train(
                 eprintln!("           val   {:>5}  loss {:.4}  ppl {:.1}", step + 1, vloss, vloss.exp());
             }
         }
+        if let Some(cb) = ckpt.as_deref_mut() {
+            if cfg.save_every > 0 && (step + 1) % cfg.save_every == 0 && step + 1 < cfg.steps {
+                cb(step + 1, model, ctx, &opt, &rng);
+            }
+        }
+        if vulpes_core::stop::stop_requested() {
+            interrupted = true;
+            eprintln!(
+                "stop requested after step {} — saving state (resume with the same --steps {})",
+                step + 1,
+                cfg.steps
+            );
+            break;
+        }
     }
+    let end_step = start_step + losses.len();
     if let Some(p) = opt_out {
-        if let Err(e) = opt.save(p) {
+        let st = RunState { sched_step: end_step, rng: rng.state() };
+        if let Err(e) = opt.save_state(p, &st) {
             eprintln!("warning: save optimizer state {}: {}", p.display(), e);
         }
     }
-    TrainReport { losses, lrs, val: val_losses, seconds: start.elapsed().as_secs_f32() }
+    TrainReport {
+        losses,
+        lrs,
+        val: val_losses,
+        seconds: start.elapsed().as_secs_f32(),
+        start_step,
+        end_step,
+        interrupted,
+    }
 }

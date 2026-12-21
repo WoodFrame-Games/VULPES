@@ -34,12 +34,13 @@ fn run(workers: usize) -> (Vec<f32>, Vec<f32>) {
         grad_clip: 1.0,
         log_every: 0,
         eval_every: 0,
+        save_every: 0,
         workers,
         seed: 9,
         distill_alpha: 0.0,
         distill_temp: 2.0,
     };
-    let rep = train(&model, &mut ctx, &data, &tcfg, None, None, None, None);
+    let rep = train(&model, &mut ctx, &data, &tcfg, None, None, None, None, None);
     let mut flat = Vec::new();
     for (_, id) in model.param_list() {
         flat.extend_from_slice(&ctx.data(id).data);

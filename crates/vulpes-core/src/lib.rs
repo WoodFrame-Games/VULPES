@@ -5,6 +5,7 @@ pub mod pool;
 pub mod rng;
 pub mod rope_table;
 pub mod simd;
+pub mod stop;
 pub mod tensor;
 
 pub use autograd::{Ctx, Op};

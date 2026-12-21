@@ -5,6 +5,44 @@ mod server;
 
 use grammar::JsonGrammar;
 
+/// Ctrl+C during training: first press requests a graceful stop (finish the step,
+/// save checkpoint, exit), second press terminates the process immediately.
+#[cfg(windows)]
+mod ctrlc {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    type Bool = i32;
+    type Dword = u32;
+    static PRESSED: AtomicBool = AtomicBool::new(false);
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(Dword) -> Bool>, add: Bool) -> Bool;
+    }
+    extern "system" fn handler(_ctrl: Dword) -> Bool {
+        if PRESSED.swap(true, Ordering::SeqCst) {
+            return 0; // second Ctrl+C: default termination
+        }
+        vulpes_core::stop::request_stop();
+        1
+    }
+    pub fn install() {
+        PRESSED.store(false, Ordering::SeqCst);
+        unsafe {
+            SetConsoleCtrlHandler(Some(handler), 1);
+        }
+    }
+    pub fn uninstall() {
+        unsafe {
+            SetConsoleCtrlHandler(Some(handler), 0);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod ctrlc {
+    pub fn install() {}
+    pub fn uninstall() {}
+}
+
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -16,7 +54,7 @@ use vulpes_data::Dataset;
 use vulpes_gguf::{ggml_type_name, llama_meta, model_tensors, read_gguf, write_gguf, MetaValue, Quant};
 use vulpes_nn::{KvCache, Llama, LlamaConfig, SampleOpts, Sampler};
 use vulpes_tokenizer::Tokenizer;
-use vulpes_train::{eval_loss, train, Teacher, TrainConfig, TrainReport};
+use vulpes_train::{eval_loss, train, AdamW, RunState, Teacher, TrainConfig, TrainReport};
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -122,9 +160,10 @@ fn help() {
 
 Model shape comes from flags or --config <k=v file>:
   --dim 256 --layers 4 --heads 8 --kv-heads 4 --ffn 704 --ctx 256
-Training: --steps 600 --batch 8 --lr 3e-3 --warmup 50 --seed 1337 --alpha 0 --temp 2
+Training: --steps 600 (absolute target step) --batch 8 --lr 3e-3 --warmup 50 --seed 1337 --alpha 0 --temp 2
           --workers N (0 = auto: batch workers, each single-threaded; 1 = one batch, threaded GEMMs)
-          --resume model.vpm (weights + model.vpm.opt optimizer state if present)
+          --save-every N (periodic checkpoint model+.opt; Ctrl+C stops after current step and saves)
+          --resume model.vpm (weights + model.vpm.opt: AdamW m/v/t, schedule step, RNG — exact continuation)
           --val-data val.txt --eval-every 50 --log train.csv
           --mask-prompt 0|1 (SFT loss only on answers, default 1 for chat data)
 Sampling: --temp 0.8 --top-k 40 --top-p 0.95 --min-p 0 --penalty 1.15 --seed 42
@@ -299,6 +338,7 @@ impl<'a> CfgSrc<'a> {
             grad_clip: self.f("clip", 1.0),
             log_every: self.u("log-every", 20),
             eval_every: self.u("eval-every", 50),
+            save_every: self.u("save-every", 0),
             workers: self.u("workers", 0),
             seed: self.u("seed", 1337) as u64,
             distill_alpha: self.f("alpha", 0.0),
@@ -361,7 +401,7 @@ fn write_train_log(path: &str, rep: &TrainReport) {
     let mut s = String::from("step,loss,lr,val_loss\n");
     let mut vi = 0usize;
     for (i, loss) in rep.losses.iter().enumerate() {
-        let step = i + 1;
+        let step = rep.start_step + i + 1;
         let mut vcol = String::new();
         if vi < rep.val.len() && rep.val[vi].0 == step {
             vcol = format!("{:.6}", rep.val[vi].1);
@@ -377,6 +417,48 @@ fn write_train_log(path: &str, rep: &TrainReport) {
     if let Err(e) = std::fs::write(path, s) {
         die(format!("log {}: {}", path, e));
     }
+}
+
+fn meta_base_train(
+    a: &Args,
+    src: &CfgSrc,
+    tok: &Tokenizer,
+    ds: &Dataset,
+    tcfg: &TrainConfig,
+    ctx_len: usize,
+) -> Vec<(String, String)> {
+    let mut m: Vec<(String, String)> = vec![
+        ("mode".into(), "train".into()),
+        ("steps".into(), tcfg.steps.to_string()),
+        ("seed".into(), tcfg.seed.to_string()),
+        ("lr".into(), format!("{:e}", tcfg.lr)),
+        ("batch".into(), tcfg.batch.to_string()),
+        ("ctx".into(), ctx_len.to_string()),
+        ("workers".into(), tcfg.workers.to_string()),
+        ("save_every".into(), tcfg.save_every.to_string()),
+        ("tokenizer".into(), a.req("tokenizer")),
+        ("tokenizer_hash".into(), fnv1a_file(&a.req("tokenizer")).unwrap_or_default()),
+        ("vocab".into(), tok.vocab_size().to_string()),
+        ("data".into(), a.get("tokens").or_else(|| a.get("data")).unwrap_or("").to_string()),
+        ("data_fingerprint".into(), format!("{:016x}", ds.fingerprint())),
+        ("mask_prompt".into(), src.mask_prompt().to_string()),
+    ];
+    if let Some(r) = a.get("resume") {
+        m.push(("resumed_from".into(), r.to_string()));
+    }
+    m
+}
+
+fn finish_meta(mut base: Vec<(String, String)>, report: &TrainReport) -> Vec<(String, String)> {
+    base.push(("steps_done".into(), report.end_step.to_string()));
+    base.push(("final_loss".into(), format!("{:.6}", report.losses.last().copied().unwrap_or(f32::NAN))));
+    base.push(("seconds".into(), format!("{:.2}", report.seconds)));
+    base.push(("interrupted".into(), report.interrupted.to_string()));
+    if let Some((st, v)) = report.val.last() {
+        base.push(("val_loss".into(), format!("{:.6}", v)));
+        base.push(("val_step".into(), st.to_string()));
+    }
+    base
 }
 
 fn train_cmd(argv: &[String]) {
@@ -422,8 +504,7 @@ fn train_cmd(argv: &[String]) {
         }
     );
     let tcfg = src.train_cfg(ctx_len);
-    // Optimizer state is saved next to the output and picked up automatically
-    // when training resumes from a checkpoint (`--resume model.vpm`).
+    // Optimizer + run state live next to the output and are picked up by `--resume`.
     let opt_in_s = a
         .get("resume")
         .map(|p| format!("{}.opt", p))
@@ -431,31 +512,33 @@ fn train_cmd(argv: &[String]) {
     let opt_in = opt_in_s.as_deref().map(Path::new);
     let opt_out_s = format!("{}.opt", out);
     let opt_out = if a.has("no-opt-state") { None } else { Some(Path::new(opt_out_s.as_str())) };
-    let report = train(&model, &mut c, &ds, &tcfg, None, val.as_ref(), opt_in, opt_out);
-    let mut meta: Vec<(String, String)> = vec![
-        ("mode".into(), "train".into()),
-        ("steps".into(), tcfg.steps.to_string()),
-        ("final_loss".into(), format!("{:.6}", report.losses.last().copied().unwrap_or(f32::NAN))),
-        ("seconds".into(), format!("{:.2}", report.seconds)),
-        ("seed".into(), tcfg.seed.to_string()),
-        ("lr".into(), format!("{:e}", tcfg.lr)),
-        ("batch".into(), tcfg.batch.to_string()),
-        ("ctx".into(), ctx_len.to_string()),
-        ("workers".into(), tcfg.workers.to_string()),
-        ("tokenizer".into(), a.req("tokenizer")),
-        ("tokenizer_hash".into(), fnv1a_file(&a.req("tokenizer")).unwrap_or_default()),
-        ("vocab".into(), tok.vocab_size().to_string()),
-        ("data".into(), a.get("tokens").or_else(|| a.get("data")).unwrap_or("").to_string()),
-        ("data_fingerprint".into(), format!("{:016x}", ds.fingerprint())),
-        ("mask_prompt".into(), src.mask_prompt().to_string()),
-    ];
-    if let Some(r) = a.get("resume") {
-        meta.push(("resumed_from".into(), r.to_string()));
-    }
-    if let Some((st, v)) = report.val.last() {
-        meta.push(("val_loss".into(), format!("{:.6}", v)));
-        meta.push(("val_step".into(), st.to_string()));
-    }
+
+    let meta0 = meta_base_train(&a, &src, &tok, &ds, &tcfg, ctx_len);
+    let ckpt_out = out.clone();
+    let ckpt_opt = opt_out_s.clone();
+    let ckpt_meta = meta0.clone();
+    let ckpt_opt_on = !a.has("no-opt-state");
+    let mut ckpt = |step: usize, m: &Llama, cx: &Ctx, opt: &AdamW, r: &Rng| {
+        let mut meta = ckpt_meta.clone();
+        meta.push(("steps_done".into(), step.to_string()));
+        if let Err(e) = m.save_with_meta(cx, Path::new(&ckpt_out), &meta) {
+            eprintln!("warning: checkpoint save {}: {}", ckpt_out, e);
+        }
+        if ckpt_opt_on {
+            let st = RunState { sched_step: step, rng: r.state() };
+            if let Err(e) = opt.save_state(Path::new(&ckpt_opt), &st) {
+                eprintln!("warning: checkpoint opt state {}: {}", ckpt_opt, e);
+            }
+        }
+        eprintln!("checkpoint: step {} saved -> {}", step, ckpt_out);
+    };
+
+    ctrlc::install();
+    let report = train(&model, &mut c, &ds, &tcfg, None, val.as_ref(), opt_in, opt_out, Some(&mut ckpt));
+    ctrlc::uninstall();
+    drop(ckpt);
+
+    let meta = finish_meta(meta0, &report);
     model
         .save_with_meta(&c, Path::new(&out), &meta)
         .unwrap_or_else(|e| die(format!("save {}: {}", out, e)));
@@ -464,7 +547,17 @@ fn train_cmd(argv: &[String]) {
         eprintln!("log: {}", p);
     }
     let last = report.losses.last().copied().unwrap_or(f32::NAN);
-    eprintln!("done: final loss {:.4}, {} steps in {:.1}s, saved {}", last, tcfg.steps, report.seconds, out);
+    if report.interrupted {
+        eprintln!(
+            "interrupted at step {}/{}: final loss {:.4}, saved {} + {}.opt; continue: vulpes train ... --resume {} (same --steps {})",
+            report.end_step, tcfg.steps, last, out, out, out, tcfg.steps
+        );
+    } else {
+        eprintln!(
+            "done: final loss {:.4}, steps {}..{} in {:.1}s, saved {}",
+            last, report.start_step, report.end_step, report.seconds, out
+        );
+    }
 }
 
 fn distill_cmd(argv: &[String]) {
@@ -523,16 +616,22 @@ fn distill_cmd(argv: &[String]) {
     eprintln!("distillation: alpha={} temp={}", alpha, tcfg_train.distill_temp);
     let mut teacher = Teacher { model: &tmodel, ctx: &mut tctx, n_params: tn };
     let val = load_val_dataset(&a, &tok, train_ctx, src.mask_prompt());
-    let report = train(&model, &mut c, &ds, &tcfg_train, Some(&mut teacher), val.as_ref(), None, None);
-    let mut meta: Vec<(String, String)> = vec![
+
+    let opt_in_s = a
+        .get("student")
+        .map(|p| format!("{}.opt", p))
+        .filter(|p| Path::new(p).exists());
+    let opt_in = opt_in_s.as_deref().map(Path::new);
+    let opt_out_s = format!("{}.opt", out);
+    let opt_out = if a.has("no-opt-state") { None } else { Some(Path::new(opt_out_s.as_str())) };
+    let mut meta0: Vec<(String, String)> = vec![
         ("mode".into(), "distill".into()),
         ("steps".into(), tcfg_train.steps.to_string()),
-        ("final_loss".into(), format!("{:.6}", report.losses.last().copied().unwrap_or(f32::NAN))),
-        ("seconds".into(), format!("{:.2}", report.seconds)),
         ("seed".into(), tcfg_train.seed.to_string()),
         ("lr".into(), format!("{:e}", tcfg_train.lr)),
         ("batch".into(), tcfg_train.batch.to_string()),
         ("ctx".into(), train_ctx.to_string()),
+        ("save_every".into(), tcfg_train.save_every.to_string()),
         ("alpha".into(), alpha.to_string()),
         ("temp_distill".into(), tcfg_train.distill_temp.to_string()),
         ("teacher".into(), teacher_path.clone()),
@@ -543,12 +642,43 @@ fn distill_cmd(argv: &[String]) {
         ("data_fingerprint".into(), format!("{:016x}", ds.fingerprint())),
     ];
     if let Some(p) = a.get("student") {
-        meta.push(("resumed_from".into(), p.to_string()));
+        meta0.push(("resumed_from".into(), p.to_string()));
     }
-    if let Some((st, v)) = report.val.last() {
-        meta.push(("val_loss".into(), format!("{:.6}", v)));
-        meta.push(("val_step".into(), st.to_string()));
-    }
+    let ckpt_out = out.clone();
+    let ckpt_opt = opt_out_s.clone();
+    let ckpt_meta = meta0.clone();
+    let ckpt_opt_on = !a.has("no-opt-state");
+    let mut ckpt = |step: usize, m: &Llama, cx: &Ctx, opt: &AdamW, r: &Rng| {
+        let mut meta = ckpt_meta.clone();
+        meta.push(("steps_done".into(), step.to_string()));
+        if let Err(e) = m.save_with_meta(cx, Path::new(&ckpt_out), &meta) {
+            eprintln!("warning: checkpoint save {}: {}", ckpt_out, e);
+        }
+        if ckpt_opt_on {
+            let st = RunState { sched_step: step, rng: r.state() };
+            if let Err(e) = opt.save_state(Path::new(&ckpt_opt), &st) {
+                eprintln!("warning: checkpoint opt state {}: {}", ckpt_opt, e);
+            }
+        }
+        eprintln!("checkpoint: step {} saved -> {}", step, ckpt_out);
+    };
+
+    ctrlc::install();
+    let report = train(
+        &model,
+        &mut c,
+        &ds,
+        &tcfg_train,
+        Some(&mut teacher),
+        val.as_ref(),
+        opt_in,
+        opt_out,
+        Some(&mut ckpt),
+    );
+    ctrlc::uninstall();
+    drop(ckpt);
+
+    let meta = finish_meta(meta0, &report);
     model
         .save_with_meta(&c, Path::new(&out), &meta)
         .unwrap_or_else(|e| die(format!("save {}: {}", out, e)));
@@ -557,7 +687,17 @@ fn distill_cmd(argv: &[String]) {
         eprintln!("log: {}", p);
     }
     let last = report.losses.last().copied().unwrap_or(f32::NAN);
-    eprintln!("done: final loss {:.4}, saved {}", last, out);
+    if report.interrupted {
+        eprintln!(
+            "interrupted at step {}/{}: final loss {:.4}, saved {} + {}.opt; continue: vulpes distill ... --student {} (same --steps {})",
+            report.end_step, tcfg_train.steps, last, out, out, out, tcfg_train.steps
+        );
+    } else {
+        eprintln!(
+            "done: final loss {:.4}, steps {}..{} in {:.1}s, saved {}",
+            last, report.start_step, report.end_step, report.seconds, out
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

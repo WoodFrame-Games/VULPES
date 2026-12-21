@@ -10,3 +10,7 @@
 /models/teacher/
 *.ids
 *.log
+
+/models/*.pid
+# Not part of the project: data written by other tools into this working directory.
+/TGDATA/

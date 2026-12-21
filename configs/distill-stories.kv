@@ -1,0 +1,24 @@
+# Дистилляция TinyStories: маленький ученик (~4.2M) учится на продолжениях учителя Qwen3-4B.
+# Данные: scripts/teacher_to_chat.py из C:\Work\Minerva\training\data\teacher_qwen3_4b.jsonl
+# Обучение: SFT-маска (лосс только по completion учителя), chat-шаблон <|user|>/<|assistant|>.
+dim = 256
+layers = 4
+heads = 8
+kv-heads = 4
+ffn = 768
+ctx = 384
+rope-base = 10000
+eps = 1e-5
+tie = 1
+
+steps = 700
+batch = 8
+lr = 3e-3
+warmup = 60
+min-lr-ratio = 0.1
+wd = 0.1
+clip = 1.0
+log-every = 50
+eval-every = 100
+seed = 1337
+mask-prompt = 1
