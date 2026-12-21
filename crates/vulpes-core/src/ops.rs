@@ -313,6 +313,189 @@ pub fn cross_entropy_masked(logits: &Tensor, targets: &[u32], mask: &[u8]) -> (T
     (Tensor::scalar(loss / count.max(1.0)), probs)
 }
 
+/// Queries per block in flash attention (training forward and backward).
+pub const FLASH_CHUNK: usize = 64;
+
+/// Flash-style causal attention forward: o [H,T,D] and log-sum-exp [H,T].
+/// Never materializes [H,T,T]: scores/p live in a [chunk, T] buffer per head.
+/// k/v have the same head count as q (apply repeat_kv first for GQA).
+pub fn flash_attention_forward(q: &Tensor, k: &Tensor, v: &Tensor, scale: f32, chunk: usize) -> (Tensor, Tensor) {
+    assert_eq!(q.ndim(), 3);
+    assert_eq!(k.shape, v.shape, "flash: k/v shape mismatch");
+    let (h, t, d) = (q.shape[0], q.shape[1], q.shape[2]);
+    let tk = k.shape[1];
+    assert_eq!(k.shape[0], h);
+    assert_eq!(k.shape[2], d);
+    assert!(tk >= t, "flash: keys ({}) shorter than queries ({})", tk, t);
+    let mut o = Tensor::zeros(&[h, t, d]);
+    let mut lse = Tensor::zeros(&[h, t]);
+    let mut buf = vec![0.0f32; chunk * tk];
+    for hi in 0..h {
+        let qbase = hi * t * d;
+        let kbase = hi * tk * d;
+        let vbase = kbase;
+        let obase = qbase;
+        let mut b0 = 0usize;
+        while b0 < t {
+            let bq = chunk.min(t - b0);
+            let kend = b0 + bq;
+            let n = bq * kend;
+            simd::gemm_nt(
+                bq,
+                kend,
+                d,
+                &q.data[qbase + b0 * d..],
+                &k.data[kbase..kbase + kend * d],
+                &mut buf[..n],
+            );
+            for i in 0..bq {
+                let row = &mut buf[i * kend..(i + 1) * kend];
+                let last = b0 + i;
+                let mut mx = f32::NEG_INFINITY;
+                for j in 0..=last {
+                    let sv = row[j] * scale;
+                    row[j] = sv;
+                    if sv > mx {
+                        mx = sv;
+                    }
+                }
+                let mut sum = 0.0f32;
+                for j in 0..=last {
+                    let e = (row[j] - mx).exp();
+                    row[j] = e;
+                    sum += e;
+                }
+                let inv = 1.0 / sum;
+                for j in 0..=last {
+                    row[j] *= inv;
+                }
+                for j in (last + 1)..kend {
+                    row[j] = 0.0;
+                }
+                lse.data[hi * t + b0 + i] = mx + sum.ln();
+            }
+            simd::gemm_nn(
+                bq,
+                d,
+                kend,
+                &buf[..n],
+                &v.data[vbase..vbase + kend * d],
+                &mut o.data[obase + b0 * d..obase + (b0 + bq) * d],
+            );
+            b0 += bq;
+        }
+    }
+    (o, lse)
+}
+
+/// Flash-style causal attention backward. Recomputes probabilities block by block
+/// from q, k, v, o and lse; returns (dq, dk, dv).
+pub fn flash_attention_backward(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    o: &Tensor,
+    lse: &Tensor,
+    dout: &Tensor,
+    scale: f32,
+    chunk: usize,
+) -> (Tensor, Tensor, Tensor) {
+    let (h, t, d) = (q.shape[0], q.shape[1], q.shape[2]);
+    let tk = k.shape[1];
+    let mut dq = Tensor::zeros(&[h, t, d]);
+    let mut dk = Tensor::zeros(&[h, tk, d]);
+    let mut dv = Tensor::zeros(&[h, tk, d]);
+
+    // delta[h,i] = sum_d dO[h,i,d] * o[h,i,d]
+    let mut delta = vec![0.0f32; h * t];
+    for hi in 0..h {
+        for i in 0..t {
+            let off = (hi * t + i) * d;
+            let mut s = 0.0f32;
+            for j in 0..d {
+                s += dout.data[off + j] * o.data[off + j];
+            }
+            delta[hi * t + i] = s;
+        }
+    }
+
+    let mut p = vec![0.0f32; chunk * tk];
+    let mut dp = vec![0.0f32; chunk * tk];
+    let mut ds = vec![0.0f32; chunk * tk];
+    let mut tmp = vec![0.0f32; tk * d];
+
+    for hi in 0..h {
+        let qbase = hi * t * d;
+        let kbase = hi * tk * d;
+        let vbase = kbase;
+        let mut b0 = 0usize;
+        while b0 < t {
+            let bq = chunk.min(t - b0);
+            let kend = b0 + bq;
+            let n = bq * kend;
+            // scores = Q_blk @ K^T
+            simd::gemm_nt(
+                bq,
+                kend,
+                d,
+                &q.data[qbase + b0 * d..],
+                &k.data[kbase..kbase + kend * d],
+                &mut p[..n],
+            );
+            // p = exp(scores * scale - lse), causal mask
+            for i in 0..bq {
+                let row = &mut p[i * kend..(i + 1) * kend];
+                let l = lse.data[hi * t + b0 + i];
+                let last = b0 + i;
+                for j in 0..=last {
+                    row[j] = (row[j] * scale - l).exp();
+                }
+                for j in (last + 1)..kend {
+                    row[j] = 0.0;
+                }
+            }
+            // dP = dO_blk @ V^T
+            simd::gemm_nt(
+                bq,
+                kend,
+                d,
+                &dout.data[qbase + b0 * d..],
+                &v.data[vbase..vbase + kend * d],
+                &mut dp[..n],
+            );
+            // dS = p * (dP - delta) * scale
+            for i in 0..bq {
+                let dl = delta[hi * t + b0 + i];
+                for j in 0..kend {
+                    let idx = i * kend + j;
+                    ds[idx] = p[idx] * (dp[idx] - dl) * scale;
+                }
+            }
+            // dV[..kend] += P^T @ dO_blk
+            simd::gemm_tn(kend, d, bq, &p[..n], &dout.data[qbase + b0 * d..], &mut tmp[..kend * d]);
+            for x in 0..kend * d {
+                dv.data[vbase + x] += tmp[x];
+            }
+            // dQ_blk = dS @ K_blk
+            simd::gemm_nn(
+                bq,
+                d,
+                kend,
+                &ds[..n],
+                &k.data[kbase..kbase + kend * d],
+                &mut dq.data[qbase + b0 * d..qbase + (b0 + bq) * d],
+            );
+            // dK[..kend] += dS^T @ Q_blk
+            simd::gemm_tn(kend, d, bq, &ds[..n], &q.data[qbase + b0 * d..], &mut tmp[..kend * d]);
+            for x in 0..kend * d {
+                dk.data[kbase + x] += tmp[x];
+            }
+            b0 += bq;
+        }
+    }
+    (dq, dk, dv)
+}
+
 /// Temperature-scaled KL(teacher || student), mean over tokens, multiplied by T^2.
 pub fn kl_div(student: &Tensor, teacher: &Tensor, temp: f32) -> Tensor {
     assert_eq!(student.shape, teacher.shape);

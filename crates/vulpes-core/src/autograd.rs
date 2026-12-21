@@ -28,6 +28,7 @@ pub enum Op {
     MergeHeads { x: usize, h: usize },
     RepeatKv { x: usize, rep: usize },
     TransposeHd { x: usize },
+    FlashAttention { q: usize, k: usize, v: usize, scale: f32, lse: Vec<f32> },
     CrossEntropy { logits: usize, targets: Vec<u32> },
     CrossEntropyMasked { logits: usize, targets: Vec<u32>, mask: Vec<u8> },
     KlDiv { student: usize, teacher: usize, temp: f32 },
@@ -413,6 +414,15 @@ impl Ctx {
                 }
                 vec![(*x, dx)]
             }
+            Op::FlashAttention { q, k, v, scale, lse } => {
+                let qd = &self.nodes[*q].data;
+                let kd = &self.nodes[*k].data;
+                let vd = &self.nodes[*v].data;
+                let lse_t = Tensor::from_vec(&[qd.shape[0], qd.shape[1]], lse.clone());
+                let (dq, dk, dv) =
+                    ops::flash_attention_backward(qd, kd, vd, &self.nodes[id].data, &lse_t, g, *scale, ops::FLASH_CHUNK);
+                vec![(*q, dq), (*k, dk), (*v, dv)]
+            }
             Op::CrossEntropy { logits, targets } => {
                 let ld = &self.nodes[*logits].data;
                 let (t, v) = (ld.shape[0], ld.shape[1]);
@@ -540,6 +550,18 @@ impl Ctx {
     pub fn transpose_hd(&mut self, x: usize) -> usize {
         let out = ops::transpose_hd(&self.nodes[x].data);
         self.push(out, Op::TransposeHd { x }, &[x])
+    }
+
+    /// Flash causal attention over q, k, v [H, T, D] (same head count; GQA via repeat_kv).
+    pub fn attention(&mut self, q: usize, k: usize, v: usize, scale: f32) -> usize {
+        let (o, lse) = ops::flash_attention_forward(
+            &self.nodes[q].data,
+            &self.nodes[k].data,
+            &self.nodes[v].data,
+            scale,
+            ops::FLASH_CHUNK,
+        );
+        self.push(o, Op::FlashAttention { q, k, v, scale, lse: lse.data }, &[q, k, v])
     }
 
     pub fn cross_entropy(&mut self, logits: usize, targets: &[u32]) -> usize {

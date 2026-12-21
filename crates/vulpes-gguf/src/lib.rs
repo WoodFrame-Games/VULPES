@@ -109,6 +109,18 @@ impl Gguf {
         m
     }
 
+    /// Same as `tensor_map` but moves tensor data instead of cloning it
+    /// (halves peak RAM when loading a teacher or a GGUF model for inference).
+    pub fn into_tensor_map(self) -> HashMap<String, (Vec<usize>, Vec<f32>)> {
+        let mut m = HashMap::with_capacity(self.tensors.len());
+        for t in self.tensors {
+            let mut shape = t.dims;
+            shape.reverse();
+            m.insert(t.name, (shape, t.data));
+        }
+        m
+    }
+
     pub fn config(&self) -> Result<LlamaConfig, String> {
         let arch = self.meta_str("general.architecture").unwrap_or("llama");
         if arch != "llama" {

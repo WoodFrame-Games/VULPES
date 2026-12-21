@@ -2,8 +2,8 @@
  * the `native-kernels` feature is enabled.
  *
  * Contract (same as Rust fallbacks):
- *   a, b, c are row-major float32; c is ACCUMULATED into (caller zeroes it).
- *   gemm_nn: c[m,n] += a[m,k] * b[k,n]
+ *   a, b, c are row-major float32; c is OVERWRITTEN (C = A*B, not C += A*B).
+ *   gemm_nn: c[m,n] = a[m,k] * b[k,n]
  *   gemm_nt: c[m,n] += a[m,k] * b[n,k]^T
  *   gemm_tn: c[m,n] += a[k,m]^T * b[k,n]
  * Callers must check AVX2+FMA before entering (vulpes-core does).
@@ -50,7 +50,7 @@ void vulpes_gemm_nt(size_t m, size_t n, size_t k,
                     const float *a, const float *b, float *c) {
     for (size_t i = 0; i < m; i++) {
         for (size_t j = 0; j < n; j++) {
-            c[i * n + j] += vulpes_dot_avx2(a + i * k, b + j * k, k);
+            c[i * n + j] = vulpes_dot_avx2(a + i * k, b + j * k, k);
         }
     }
 }
@@ -60,6 +60,7 @@ __attribute__((target("avx2,fma")))
 #endif
 void vulpes_gemm_tn(size_t m, size_t n, size_t k,
                     const float *a, const float *b, float *c) {
+    for (size_t i = 0; i < m * n; i++) c[i] = 0.0f;
     for (size_t p = 0; p < k; p++) {
         const float *arow = a + p * m;
         const float *brow = b + p * n;

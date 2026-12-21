@@ -54,15 +54,15 @@ fn gemm_paths_match_naive() {
         let b_nt: Vec<f32> = (0..n * k).map(|_| rng.normal()).collect();
         let a_tn: Vec<f32> = (0..k * m).map(|_| rng.normal()).collect();
 
-        let mut c = vec![0.0f32; m * n];
+        let mut c = vec![123.0f32; m * n]; // dirty buffer: kernels must overwrite
         simd::gemm_nn(m, n, k, &a, &b_nn, &mut c);
         assert!(close(&c, &naive_nn(m, n, k, &a, &b_nn)), "gemm_nn {}x{}x{}", m, n, k);
 
-        let mut c = vec![0.0f32; m * n];
+        let mut c = vec![123.0f32; m * n]; // dirty buffer: kernels must overwrite
         simd::gemm_nt(m, n, k, &a, &b_nt, &mut c);
         assert!(close(&c, &naive_nt(m, n, k, &a, &b_nt)), "gemm_nt {}x{}x{}", m, n, k);
 
-        let mut c = vec![0.0f32; m * n];
+        let mut c = vec![123.0f32; m * n]; // dirty buffer: kernels must overwrite
         simd::gemm_tn(m, n, k, &a_tn, &b_nn, &mut c);
         assert!(close(&c, &naive_tn(m, n, k, &a_tn, &b_nn)), "gemm_tn {}x{}x{}", m, n, k);
     }

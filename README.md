@@ -12,7 +12,7 @@
 | C + x86-64 ASM ядра (`--features native-kernels`) | `csrc/`, `asm/` | собираются clang'ом, тесты проходят |
 | Reverse-mode autograd (17 операций) | `vulpes-core` | gradcheck: 100 координат, max rel err 0.0083 |
 | Byte-level BPE: инкрементальный тренер (куча + пары→слова), байт-в-байт как наивный | `vulpes-tokenizer` | готово |
-| LLAMA-модель, KV-кэш со скользящим окном, chunked prefill, чекпоинты `.vpm`, сэмплирование (top-k/top-p/min-p/penalty) | `vulpes-nn` | готово |
+| LLAMA-модель, KV-кэш со скользящим окном, flash-attention в обучении (chunk 64) и chunked prefill (chunk 256), чекпоинты `.vpm`, сэмплирование | `vulpes-nn` | готово |
 | GGUF v3 reader/writer: F32, F16, BF16, Q4_0/Q4_1/Q5_0/Q5_1/Q8_0, Q2_K..Q6_K; экспорт F32/F16/Q8_0/Q4_0 | `vulpes-gguf` | готово, де-квант бит-в-бит с эталоном `gguf` |
 | Датасеты диалогов `U:/A:` и текста, SFT-маска промпта | `vulpes-data` | готово |
 | AdamW (с сохранением состояния), warmup+cosine, CE / masked CE / KL, валидация, CSV-лог, resume | `vulpes-train` | готово |
@@ -39,13 +39,15 @@
 
 | Модель | До tiled GEMM / batch workers | Сейчас (`--workers 0`) | Ускорение |
 |---|---|---|---|
-| tiny 0.52M, ctx 128 (400 шагов) | 111 с (≈3 700 tok/s) | **9.3 с** (≈44 000 tok/s) | 4.9× |
-| 1.84M (dim 256, 2 слоя, ffn 768) | 3 544 tok/s | **8 505 tok/s** | 2.4× |
-| 3.41M (dim 256, 4 слоя, ffn 768) | 1 926 tok/s | **4 617 tok/s** | 2.4× |
-| 10.13M (dim 384, 6 слоёв, ffn 1024) | 909 tok/s | **1 821 tok/s** | 2.0× |
+| tiny 0.52M, ctx 128 (400 шагов) | 111 с (≈3 700 tok/s) | **9 с** (≈44 000 tok/s) | ~5× |
+| 1.84M (dim 256, 2 слоя, ffn 768) | 3 544 tok/s | **10 076 tok/s** | 2.8× |
+| 3.41M (dim 256, 4 слоя, ffn 768) | 1 926 tok/s | **5 376 tok/s** | 2.8× |
+| 10.13M (dim 384, 6 слоёв, ffn 1024) | 909 tok/s | **1 997 tok/s** | 2.2× |
+| 6.88M, ctx 1024 (dim 384, 4 слоя, ffn 1024) | ~1 040 tok/s | **1 431 tok/s** | 1.4× |
 
-Складывается из: tiled AVX2-микрокернели (×1.35–1.4 на модель) + data-parallel по сэмплам батча (×1.4–1.8).
-На 10M модели 100M токенов теперь ≈ 15 часов CPU вместо ≈ 30.
+Складывается из: tiled AVX2-микрокернели (×1.35–1.4) + data-parallel по сэмплам батча (×1.4–1.8)
++ flash-attention в обучении (+10–18% скорости и память O(H·T·D) вместо O(H·T²) на слой).
+На 10M модели 100M токенов теперь ≈ 14 часов CPU вместо ≈ 30.
 
 ## Быстрый старт
 
@@ -150,6 +152,7 @@ cargo test -p vulpes-core --release --features native-kernels
 - `vulpes-core/tests/loss_grad.rs` — CE и KL backward численно
 - `vulpes-core/tests/simd.rs` — GEMM против наивной реализации (размеры не кратны 8, большой размер для многопоточного пути)
 - `vulpes-train/tests/gradcheck.rs` — сквозной gradcheck всей LLAMA: CE + KL, 100 координат
+- `vulpes-core/tests/flash.rs` — flash-attention forward против эталонных ops, backward численно, независимость от размера блока (5 против 64)
 - `vulpes-train/tests/parallel_batch.rs` — обучение с 3 воркерами совпадает с последовательным (loss и веса)
 - `vulpes-tokenizer/tests/bpe_equiv.rs` — инкрементальный BPE-тренер даёт байт-в-байт тот же словарь и список merge, что наивный (на `data/ru_chat.txt` и синтетике)
 - `vulpes-nn/tests/kv_cache.rs` — префилл длиннее `ATTN_CHUNK` (300 токенов) и хвост после него совпадают с полным forward; `shift` окна
@@ -171,7 +174,7 @@ cargo test -p vulpes-core --release --features native-kernels
 ## Ограничения текущей версии
 
 - Скользящее окно: RoPE-перебазирование точно для ключей первого слоя; на глубоких слоях скрытые состояния хранимых токенов посчитаны со старым контекстом (стандартное приближение KV-cache shift)
-- Chunked attention работает в инференсе/префилле (`ATTN_CHUNK = 256`, память O(H·chunk·total)); обучение по-прежнему материализует матрицу `[H, T, T]` — flash-attention с обратным проходом ещё впереди
+- Внимание нигде не материализует `[H, T, T]`: обучение — flash-attention (forward сохраняет `o` и `lse`, backward пересчитывает вероятности блоками по 64), инференс/префилл — chunked attention блоками по 256; `lse` хранится в варианте `Op`, поэтому `Op` клонируется на шаг
 - Batch workers держат копию параметров на воркер (память: `workers × params × 4 байта`); для 10M модели и 4 воркеров это ~160 МБ, для 1B — уже неприемлемо без ZeRO-подобного шаринга
 - Токенизатор: тренер инкрементальный (5 МБ / 40K уникальных слов / 4096 vocab: 7.6 с → 3.5 с, результат идентичен), энкодер по-прежнему O(n²) на чанк
 - K-кванты (Q2_K..Q6_K) поддержаны только на чтение; экспорт — F32/F16/Q8_0/Q4_0; `gemm_tn` в native-режиме однопоточный

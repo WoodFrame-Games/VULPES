@@ -32,6 +32,23 @@ vulpes_gemm_nn_asm:
     mov rax, r10
     imul rax, r13
     lea rdi, [r12 + rax * 4]          /* crow = c + i*n */
+    /* overwrite contract: zero c row first */
+    xor rax, rax
+    vxorps ymm0, ymm0, ymm0
+.L_zero8:
+    lea rdx, [rax + 8]
+    cmp rdx, r13
+    ja .L_zero1
+    vmovups ymmword ptr [rdi + rax * 4], ymm0
+    add rax, 8
+    jmp .L_zero8
+.L_zero1:
+    cmp rax, r13
+    jae .L_zero_done
+    mov dword ptr [rdi + rax * 4], 0
+    inc rax
+    jmp .L_zero1
+.L_zero_done:
     xor r11, r11                      /* p = 0 */
 .L_p:
     cmp r11, r14

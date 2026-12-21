@@ -192,11 +192,8 @@ impl Llama {
             let k = ctx.rope(k, cfg.rope_base, 0);
             let k = ctx.repeat_kv(k, rep);
             let v = ctx.repeat_kv(v, rep);
-            let kt = ctx.transpose_hd(k);
-            let scores = ctx.matmul(q, kt);
-            let scores = ctx.mul_scalar(scores, scale);
-            let p = ctx.causal_softmax(scores);
-            let o = ctx.matmul(p, v);
+            // Flash causal attention: no [H, T, T] matrix in forward or backward.
+            let o = ctx.attention(q, k, v, scale);
             let o = ctx.merge_heads(o, h);
             let o = ctx.linear(o, l.wo);
             x = ctx.add(x, o);
