@@ -146,6 +146,21 @@ KL-дистилляция по-прежнему считается по всем
 - `complete()` принимает колбэк `on_token`, общий для non-stream и SSE путей; при одинаковом seed
   текст стрима совпадает с обычным ответом (проверяет `scripts/test_server.py`).
 
+## Сэмплирование: Mirostat v2
+
+`Sampler { opts, mirostat: Option<Mirostat> }` в `vulpes-nn`; `Mirostat::new(tau, eta)` стартует с `mu = 2·tau`.
+`sample_mirostat`: штраф повторов → температура → сортировка вероятностей → префикс, пока накопленная
+вероятность < `exp(mu)` → выборка внутри префикса → `surprise = −ln(p)`, `mu = clamp(mu − eta·(surprise − tau), −20, 20)`.
+`temp ≤ 0` — жадная выборка без обновления `mu`. CLI: `--mirostat 2 --tau 5 --eta 0.1`; сервер пока использует
+top-k/top-p/min-p. Тесты `tests/sampler.rs`.
+
+## Плоский датасет и `vulpes eval`
+
+`Dataset { tokens: Vec<u32>, masks: Vec<u8>, ctx, stride, n_windows }`: поток токенов хранится один раз,
+`window(i)` возвращает срезы `вход/цель/маска` без копий (`masks` пуст → все позиции обучаются).
+`load_ids` читает u32 LE файл сразу в плоский вектор (4 байта/токен). `vulpes eval` считает `eval_loss`
+(средний CE/masked CE по окнам, без градиентов) и печатает loss, ppl, sequences, tok/s для `.vpm` и `.gguf`.
+
 ## Экспорт K-квантов (Q4_K, Q6_K)
 
 `export-gguf --quant q4_k|q6_k`. Пишутся только тензоры с `row % 256 == 0` (row = последняя размерность,

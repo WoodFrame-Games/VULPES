@@ -165,18 +165,13 @@ pub fn eval_loss(model: &Llama, ctx: &mut Ctx, data: &Dataset) -> f32 {
     let mut total = 0.0f32;
     let mut count = 0usize;
     for i in 0..data.len() {
-        let seq = &data.seqs[i];
-        let mask = &data.masks[i];
+        let (input, target, mask) = data.window(i);
         ctx.truncate(n_params);
-        let input = &seq[..data.ctx];
-        let target = &seq[1..=data.ctx];
-        let m = &mask[1..=data.ctx];
         let logits = model.forward(ctx, input);
         let ld = ctx.data(logits);
-        let loss = if m.iter().any(|&x| x == 0) {
-            ops::cross_entropy_masked(ld, target, m).0.data[0]
-        } else {
-            ops::cross_entropy(ld, target).0.data[0]
+        let loss = match mask {
+            Some(m) if m.iter().any(|&x| x == 0) => ops::cross_entropy_masked(ld, target, m).0.data[0],
+            _ => ops::cross_entropy(ld, target).0.data[0],
         };
         total += loss;
         count += 1;

@@ -483,6 +483,99 @@ pub fn sample(logits: &[f32], o: &SampleOpts, recent: &[u32], rng: &mut Rng) -> 
     idx[keep - 1] as u32
 }
 
+/// Mirostat v2 sampling state: targets surprise `tau`, updates `mu` with rate `eta`.
+pub struct Mirostat {
+    pub tau: f32,
+    pub eta: f32,
+    pub mu: f32,
+}
+
+impl Mirostat {
+    pub fn new(tau: f32, eta: f32) -> Self {
+        Self { tau, eta, mu: 2.0 * tau }
+    }
+}
+
+/// Mirostat v2: truncate the sorted distribution where cumulative probability reaches
+/// exp(mu), sample from that prefix, then move mu toward the target surprise `tau`.
+pub fn sample_mirostat(logits: &[f32], o: &SampleOpts, recent: &[u32], m: &mut Mirostat, rng: &mut Rng) -> u32 {
+    if o.temp <= 0.0 {
+        return sample(logits, o, recent, rng);
+    }
+    let mut l = logits.to_vec();
+    if o.penalty > 1.0 {
+        for &id in recent {
+            let i = id as usize;
+            if i < l.len() {
+                if l[i] > 0.0 {
+                    l[i] /= o.penalty;
+                } else {
+                    l[i] *= o.penalty;
+                }
+            }
+        }
+    }
+    let inv = 1.0 / o.temp;
+    let mx = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let mut idx: Vec<usize> = (0..l.len()).collect();
+    idx.sort_by(|&a, &b| l[b].partial_cmp(&l[a]).unwrap_or(std::cmp::Ordering::Equal));
+    let mut probs: Vec<f32> = idx.iter().map(|&i| ((l[i] - mx) * inv).exp()).collect();
+    let sum: f32 = probs.iter().sum();
+    for p in probs.iter_mut() {
+        *p /= sum;
+    }
+
+    let et = m.mu.exp();
+    let mut tt = 0.0f32;
+    let mut n = probs.len();
+    for (i, &p) in probs.iter().enumerate() {
+        tt += p;
+        if tt >= et {
+            n = i + 1;
+            break;
+        }
+    }
+    let r = rng.next_f32() * tt;
+    let mut acc = 0.0f32;
+    let mut chosen = n - 1;
+    let mut p_chosen = probs[n - 1];
+    for k in 0..n {
+        acc += probs[k];
+        if r <= acc {
+            chosen = k;
+            p_chosen = probs[k];
+            break;
+        }
+    }
+    let surprise = -p_chosen.max(1e-12).ln();
+    m.mu = (m.mu - m.eta * (surprise - m.tau)).clamp(-20.0, 20.0);
+    idx[chosen] as u32
+}
+
+/// Sampler combining `SampleOpts` with an optional mirostat v2 state.
+pub struct Sampler {
+    pub opts: SampleOpts,
+    pub mirostat: Option<Mirostat>,
+}
+
+impl Sampler {
+    pub fn new(opts: SampleOpts) -> Self {
+        Self { opts, mirostat: None }
+    }
+
+    pub fn with_mirostat(mut self, tau: f32, eta: f32) -> Self {
+        self.mirostat = Some(Mirostat::new(tau, eta));
+        self
+    }
+
+    pub fn next(&mut self, logits: &[f32], recent: &[u32], rng: &mut Rng) -> u32 {
+        match self.mirostat.as_mut() {
+            Some(m) => sample_mirostat(logits, &self.opts, recent, m, rng),
+            None => sample(logits, &self.opts, recent, rng),
+        }
+    }
+}
+
 /// Per-layer KV cache for incremental decoding. Layout per layer: [kv_heads, max_len, head_dim].
 pub struct KvCache {
     pub n_layers: usize,

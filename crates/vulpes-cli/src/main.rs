@@ -11,9 +11,9 @@ use std::time::Instant;
 use vulpes_core::{Ctx, Rng};
 use vulpes_data::Dataset;
 use vulpes_gguf::{ggml_type_name, llama_meta, model_tensors, read_gguf, write_gguf, MetaValue, Quant};
-use vulpes_nn::{sample, KvCache, Llama, LlamaConfig, SampleOpts};
+use vulpes_nn::{KvCache, Llama, LlamaConfig, SampleOpts, Sampler};
 use vulpes_tokenizer::Tokenizer;
-use vulpes_train::{train, Teacher, TrainConfig, TrainReport};
+use vulpes_train::{eval_loss, train, Teacher, TrainConfig, TrainReport};
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -30,6 +30,7 @@ fn main() {
         "serve" => serve_cmd(&argv[1..]),
         "export-gguf" => export_cmd(&argv[1..]),
         "inspect" => inspect_cmd(&argv[1..]),
+        "eval" => eval_cmd(&argv[1..]),
         "dump-tensor" => dump_tensor_cmd(&argv[1..]),
         "help" | "--help" | "-h" => help(),
         other => die(format!("unknown command '{}' (try: vulpes help)", other)),
@@ -112,6 +113,7 @@ fn help() {
                  (OpenAI-compatible: /health, /v1/models, /v1/chat/completions, /v1/completions)
   vulpes export-gguf --model models/tiny-ru.vpm --tokenizer models/ru.vbt --out models/tiny-ru.gguf
   vulpes inspect --model models/tiny-ru.gguf
+  vulpes eval    --model models/tiny-ru.vpm --tokenizer models/ru.vbt --val-data data/ru_val.txt
 
 Model shape comes from flags or --config <k=v file>:
   --dim 256 --layers 4 --heads 8 --kv-heads 4 --ffn 704 --ctx 256
@@ -121,6 +123,7 @@ Training: --steps 600 --batch 8 --lr 3e-3 --warmup 50 --seed 1337 --alpha 0 --te
           --val-data val.txt --eval-every 50 --log train.csv
           --mask-prompt 0|1 (SFT loss only on answers, default 1 for chat data)
 Sampling: --temp 0.8 --top-k 40 --top-p 0.95 --min-p 0 --penalty 1.15 --seed 42
+          --mirostat 2 --tau 5 --eta 0.1 (mirostat v2 instead of top-k/top-p)
 Export:   --quant f16|f32|q8_0|q4_0|q4_k|q6_k (default f16; --f32 is shorthand for f32; norms stay F32;
           q4_k/q6_k quantize only tensors whose row length is a multiple of 256, others fall back to F16)
 "#
@@ -526,6 +529,15 @@ fn sample_opts(a: &Args) -> SampleOpts {
 /// Prefill `prefill` at cache.len, then decode up to `max_new` tokens with the KV cache.
 /// `history` holds all tokens seen so far (for the repetition penalty) and is extended in place.
 /// Generated visible text is streamed to stdout.
+fn sampler_from_args(a: &Args) -> Sampler {
+    let opts = sample_opts(a);
+    if a.u("mirostat", 0) == 2 {
+        Sampler::new(opts).with_mirostat(a.f("tau", 5.0), a.f("eta", 0.1))
+    } else {
+        Sampler::new(opts)
+    }
+}
+
 fn generate_cached(
     r: &mut Runner,
     tok: &Tokenizer,
@@ -533,7 +545,7 @@ fn generate_cached(
     prefill: &[u32],
     history: &mut Vec<u32>,
     max_new: usize,
-    opts: &SampleOpts,
+    sampler: &mut Sampler,
     rng: &mut Rng,
 ) -> Vec<u32> {
     let v = r.model.cfg.vocab_size;
@@ -548,7 +560,7 @@ fn generate_cached(
 
     for _ in 0..max_new {
         let recent = &history[history.len().saturating_sub(64)..];
-        let next = sample(&last, opts, recent, rng);
+        let next = sampler.next(&last, recent, rng);
         if next == tok.eos || tok.is_special(next) {
             break;
         }
@@ -578,7 +590,7 @@ fn generate_cmd(argv: &[String]) {
     let mut r = Runner::load(&a.req("model"));
     let prompt = a.req("prompt");
     let max_new = a.u("tokens", 120);
-    let opts = sample_opts(&a);
+    let mut sampler = sampler_from_args(&a);
 
     let prompt_ids = if a.has("raw") { tok.encode(&prompt) } else { tok.chat_prompt(&prompt) };
     let ctx_len = r.model.cfg.ctx_len;
@@ -592,7 +604,7 @@ fn generate_cmd(argv: &[String]) {
     print!("{}", prompt);
     io::stdout().flush().ok();
     let mut rng = Rng::new(a.u("seed", 42) as u64);
-    generate_cached(&mut r, &tok, &mut cache, prefill, &mut history, max_new, &opts, &mut rng);
+    generate_cached(&mut r, &tok, &mut cache, prefill, &mut history, max_new, &mut sampler, &mut rng);
     println!();
     if a.has("ids") {
         println!("ids: {}", history.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","));
@@ -626,7 +638,7 @@ fn chat_cmd(argv: &[String]) {
     let tok = load_tok(&a.req("tokenizer"));
     let mut r = Runner::load(&a.req("model"));
     let max_new = a.u("tokens", 120);
-    let opts = sample_opts(&a);
+    let mut sampler = sampler_from_args(&a);
     let ctx_len = r.model.cfg.ctx_len;
     let mut rng = Rng::new(a.u("seed", 42) as u64);
     let mut cache = KvCache::new(&r.model.cfg);
@@ -659,7 +671,7 @@ fn chat_cmd(argv: &[String]) {
         }
         print!("bot> ");
         io::stdout().flush().ok();
-        generate_cached(&mut r, &tok, &mut cache, &turn, &mut history, max_new, &opts, &mut rng);
+        generate_cached(&mut r, &tok, &mut cache, &turn, &mut history, max_new, &mut sampler, &mut rng);
         // Record the turn boundary in the cache so the next turn continues cleanly.
         if cache.len + 1 > ctx_len {
             let drop = (ctx_len / 2).max(1).min(cache.len);
@@ -673,6 +685,50 @@ fn chat_cmd(argv: &[String]) {
         }
         println!();
     }
+}
+
+fn eval_cmd(argv: &[String]) {
+    let a = Args::parse(argv);
+    let src = CfgSrc::new(&a);
+    let tok = load_tok(&a.req("tokenizer"));
+    let mut r = Runner::load(&a.req("model"));
+    let ctx_len = a.u("ctx", r.model.cfg.ctx_len).min(r.model.cfg.ctx_len);
+    let ds = if let Some(tp) = a.get("tokens") {
+        Dataset::load_ids(Path::new(tp), ctx_len).unwrap_or_else(|e| die(format!("tokens {}: {}", tp, e)))
+    } else {
+        let data = a
+            .get("val-data")
+            .or_else(|| a.get("data"))
+            .unwrap_or_else(|| die("eval needs --val-data <file> (or --tokens <file>)".into()))
+            .to_string();
+        let path = Path::new(&data);
+        let mut ds = if a.has("text") {
+            Dataset::load_text(path, &tok, ctx_len)
+        } else {
+            Dataset::load_chat(path, &tok, ctx_len)
+        }
+        .unwrap_or_else(|e| die(format!("dataset {}: {}", data, e)));
+        if !src.mask_prompt() {
+            ds.disable_mask();
+        }
+        ds
+    };
+    if ds.is_empty() {
+        die(format!("no windows of length {} (corpus too short for ctx {})", ctx_len, ctx_len));
+    }
+    let t0 = Instant::now();
+    let loss = eval_loss(&r.model, &mut r.ctx, &ds);
+    let secs = t0.elapsed().as_secs_f32().max(1e-6);
+    let toks = ds.len() * ctx_len;
+    println!(
+        "val loss {:.4}  ppl {:.2}  sequences {}  ctx {}  tokens {}  ({:.0} tok/s)",
+        loss,
+        loss.exp(),
+        ds.len(),
+        ctx_len,
+        toks,
+        toks as f32 / secs
+    );
 }
 
 fn serve_cmd(argv: &[String]) {
