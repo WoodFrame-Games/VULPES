@@ -43,9 +43,9 @@
 - [x] HTTP-сервер OpenAI API (`vulpes serve`): chat/completions, completions, models, health
 - [x] SSE-стриминг (`stream: true`) и параллельные соединения (поток на запрос; пул GEMM безопасен для конкурентных вызовов)
 - [x] Потоковое чтение GGUF с диска (файл не грузится целиком) + передача тензоров в `Ctx` без клона (`from_tensor_map_owned`)
-- [ ] Экспорт K-квантов (Q4_K и т.п.) из VULPES
+- [x] Экспорт Q4_K и Q6_K из VULPES (`--quant q4_k|q6_k`): упаковка scales/mins, нибблов и 6-битных кодов; проверено эталонным `gguf` и `llama-cli`
 - [ ] Сэмплирование: mirostat, грамматики
-- [ ] Метрики качества на валидационном наборе
+- [ ] Метрики качества на валидационном наборе (сейчас только val loss/perplexity)
 
 ## v1.0 — Minerva
 - [x] Проверка экспортированных GGUF через `minerva analyze` / `minerva plan`

@@ -121,7 +121,8 @@ Training: --steps 600 --batch 8 --lr 3e-3 --warmup 50 --seed 1337 --alpha 0 --te
           --val-data val.txt --eval-every 50 --log train.csv
           --mask-prompt 0|1 (SFT loss only on answers, default 1 for chat data)
 Sampling: --temp 0.8 --top-k 40 --top-p 0.95 --min-p 0 --penalty 1.15 --seed 42
-Export:   --quant f16|f32|q8_0|q4_0 (default f16; --f32 is shorthand for f32; norms stay F32)
+Export:   --quant f16|f32|q8_0|q4_0|q4_k|q6_k (default f16; --f32 is shorthand for f32; norms stay F32;
+          q4_k/q6_k quantize only tensors whose row length is a multiple of 256, others fall back to F16)
 "#
     );
 }
@@ -706,7 +707,7 @@ fn export_cmd(argv: &[String]) {
         Quant::F32
     } else {
         let q = a.get("quant").unwrap_or("f16");
-        Quant::from_name(q).unwrap_or_else(|| die(format!("unknown --quant '{}' (f16, f32, q8_0, q4_0)", q)))
+        Quant::from_name(q).unwrap_or_else(|| die(format!("unknown --quant '{}' (f16, f32, q8_0, q4_0, q4_k, q6_k)", q)))
     };
     let name = a.get("name").unwrap_or("vulpes-tiny-ru").to_string();
     let meta = llama_meta(&model.cfg, &tok, &name, quant.file_type());

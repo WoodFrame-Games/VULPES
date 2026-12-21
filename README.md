@@ -13,7 +13,7 @@
 | Reverse-mode autograd (19 операций) | `vulpes-core` | gradcheck: 100 координат, max rel err 0.0083 |
 | Byte-level BPE: инкрементальный тренер (куча + пары→слова), энкодер с кэшем слов, `encode-file`; байт-в-байт как наивный | `vulpes-tokenizer` | готово |
 | LLAMA-модель, KV-кэш со скользящим окном, flash-attention в обучении (chunk 64) и chunked prefill (chunk 256), чекпоинты `.vpm`, сэмплирование | `vulpes-nn` | готово |
-| GGUF v3 reader/writer: F32, F16, BF16, Q4_0/Q4_1/Q5_0/Q5_1/Q8_0, Q2_K..Q6_K; экспорт F32/F16/Q8_0/Q4_0; чтение потоково с диска | `vulpes-gguf` | готово, де-квант бит-в-бит с эталоном `gguf` |
+| GGUF v3 reader/writer: F32, F16, BF16, Q4_0/Q4_1/Q5_0/Q5_1/Q8_0, Q2_K..Q6_K; экспорт F32/F16/Q8_0/Q4_0/Q4_K/Q6_K; чтение потоково с диска | `vulpes-gguf` | готово, де-квант бит-в-бит с эталоном `gguf` |
 | Датасеты диалогов `U:/A:` и текста, SFT-маска промпта | `vulpes-data` | готово |
 | AdamW (с сохранением состояния), warmup+cosine, CE / masked CE / KL, валидация, CSV-лог, resume | `vulpes-train` | готово |
 | CLI: tokenizer/train/distill/generate/chat/serve/export-gguf/inspect/dump-tensor | `vulpes-cli` | готово |
@@ -68,6 +68,8 @@ cargo build --release -p vulpes-cli
 # 5. Экспорт в GGUF (f16 по умолчанию; q8_0/q4_0 — квантизация при экспорте, нормы остаются F32)
 .\target\release\vulpes.exe export-gguf --model models\tiny-ru.vpm --tokenizer models\ru.vbt --out models\tiny-ru.gguf
 .\target\release\vulpes.exe export-gguf --model models\tiny-ru.vpm --tokenizer models\ru.vbt --out models\tiny-ru-Q8_0.gguf --quant q8_0
+# K-кванты (тензоры с длиной строки, кратной 256; остальные остаются F16)
+.\target\release\vulpes.exe export-gguf --model models\qtest.vpm --tokenizer models\ru.vbt --out models\qtest-Q6_K.gguf --quant q6_k
 
 # 6. Проверка в llama.cpp
 C:\Work\llama.cpp\build\bin\llama-cli.exe -m models\tiny-ru.gguf -p "Привет!" -n 50 -st --temp 0.2 --top-k 20
@@ -173,6 +175,7 @@ cargo test -p vulpes-core --release --features native-kernels
 - Проверено: экспортированный `tiny-ru.gguf` загружается `llama-cli` (b12430) и генерирует русский текст
 - Проверено: **Minerva** `analyze` и `plan` читают `tiny-ru.gguf` и `tiny-ru-Q4_K_M.gguf` (llama, F16/Q4_K_M, params 524928, layers 2, ctx 128)
 - Проверено: де-квант Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q5_0/Q8_0/F16 совпадает с эталонным пакетом `gguf` с точностью 0.000000
+- Проверено: собственный экспорт `--quant q4_k|q6_k` читается эталонным `gguf` (0.000000) и `llama-cli`; Q6_K на qtest-модели даёт тот же текст, что F16, Q4_K — в том же диапазоне деградации, что и Q4_K_M от llama-quantize на этой крошечной модели
 
 ## Ограничения текущей версии
 
@@ -181,7 +184,7 @@ cargo test -p vulpes-core --release --features native-kernels
 - Batch workers держат копию параметров на воркер (память: `workers × params × 4 байта`); для 10M модели и 4 воркеров это ~160 МБ, для 1B — уже неприемлемо без ZeRO-подобного шаринга
 - Токенизатор: тренер инкрементальный (5 МБ / 40K уникальных слов / 4096 vocab: 7.6 с → 3.5 с, результат идентичен); энкодер 0.8–1.0 с → 0.28 с на 5 МБ (18 МБ/с), вывод бит-в-бит; `--tokens` грузит готовые id, но без SFT-маски и специальных токенов
 - Кэш RoPE-таблиц растёт геометрически до максимально использованной позиции; для очень длинных контекстов (32K+) таблица занимает ~16 МБ на `(base, head_dim)`
-- K-кванты (Q2_K..Q6_K) поддержаны только на чтение; экспорт — F32/F16/Q8_0/Q4_0; `gemm_tn` в native-режиме однопоточный
+- Экспорт: F32/F16/Q8_0/Q4_0/Q4_K/Q6_K; K-кванты пишутся для тензоров с длиной строки, кратной 256 (иначе F16), нормы всегда F32; квантователи Q4_K/Q6_K — собственная реализация (не побитово как в llama-quantize), де-квант совпадает с эталоном бит-в-бит; `gemm_tn` в native-режиме однопоточный
 - Resume в `train` продолжает LR-расписание с нуля (warmup и steps — параметры нового запуска), состояние AdamW (m, v, шаг) сохраняется в `<out>.opt` и подхватывается автоматически
 - GGUF-файл читается потоково (`File` + `seek` на тензор), целиком в память не грузится; пик RAM при загрузке учителя ≈ f32-веса (раньше ≈ 3×: файл + f32 + клон)
 - HTTP-сервер: поток на соединение без ограничения их числа, без системного токена в словаре; при одновременных запросах пул GEMM отдаёт воркеры одному вызывающему, остальные считают чанки инлайн (корректно, но без внутреннего параллелизма)

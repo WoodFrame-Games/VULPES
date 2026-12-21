@@ -713,6 +713,8 @@ pub enum Quant {
     F16,
     Q8_0,
     Q4_0,
+    Q4_K,
+    Q6_K,
 }
 
 impl Quant {
@@ -722,6 +724,8 @@ impl Quant {
             "f16" | "fp16" => Some(Quant::F16),
             "q8_0" | "q8" => Some(Quant::Q8_0),
             "q4_0" | "q4" => Some(Quant::Q4_0),
+            "q4_k" | "q4_k_s" => Some(Quant::Q4_K),
+            "q6_k" => Some(Quant::Q6_K),
             _ => None,
         }
     }
@@ -732,6 +736,8 @@ impl Quant {
             Quant::F16 => "F16",
             Quant::Q8_0 => "Q8_0",
             Quant::Q4_0 => "Q4_0",
+            Quant::Q4_K => "Q4_K",
+            Quant::Q6_K => "Q6_K",
         }
     }
 
@@ -742,6 +748,8 @@ impl Quant {
             Quant::F16 => 1,
             Quant::Q4_0 => 2,
             Quant::Q8_0 => 7,
+            Quant::Q4_K => 15, // MOSTLY_Q4_K_M family
+            Quant::Q6_K => 18, // MOSTLY_Q6_K
         }
     }
 }
@@ -847,7 +855,10 @@ pub fn write_gguf(
     for t in tensors {
         let n: usize = t.shape.iter().product();
         let row = *t.shape.last().unwrap_or(&0);
-        let quantizable = !t.keep_f32 && row % 32 == 0 && matches!(quant, Quant::Q8_0 | Quant::Q4_0);
+        let is_legacy = matches!(quant, Quant::Q8_0 | Quant::Q4_0);
+        let is_k = matches!(quant, Quant::Q4_K | Quant::Q6_K);
+        let quantizable = !t.keep_f32
+            && ((is_legacy && row % 32 == 0) || (is_k && row % 256 == 0));
         let ty = match quant {
             Quant::F32 => 0u32,
             Quant::F16 => {
@@ -857,14 +868,15 @@ pub fn write_gguf(
                     1
                 }
             }
-            Quant::Q8_0 | Quant::Q4_0 => {
+            Quant::Q8_0 | Quant::Q4_0 | Quant::Q4_K | Quant::Q6_K => {
                 if t.keep_f32 {
                     0
                 } else if quantizable {
-                    if quant == Quant::Q8_0 {
-                        8
-                    } else {
-                        2
+                    match quant {
+                        Quant::Q8_0 => 8,
+                        Quant::Q4_0 => 2,
+                        Quant::Q4_K => 12,
+                        _ => 14,
                     }
                 } else {
                     1
@@ -878,8 +890,12 @@ pub fn write_gguf(
             n * 4
         } else if ty == 8 {
             n / 32 * 34
-        } else {
+        } else if ty == 2 {
             n / 32 * 18
+        } else if ty == 12 {
+            n / 256 * 144
+        } else {
+            n / 256 * 210
         };
         offsets.push(offset);
         offset += bytes;
@@ -908,7 +924,9 @@ pub fn write_gguf(
             0 => t.data.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect(),
             1 => t.data.iter().flat_map(|v| f32_to_f16(*v).to_le_bytes()).collect(),
             8 => quantize_q8_0(&t.data),
-            _ => quantize_q4_0(&t.data),
+            2 => quantize_q4_0(&t.data),
+            12 => quantize_q4_k(&t.data),
+            _ => quantize_q6_k(&t.data),
         };
         file.write_all(&buf)?;
         let written = offsets[ti] + buf.len();
@@ -981,6 +999,131 @@ pub fn quantize_q4_0(data: &[f32]) -> Vec<u8> {
         for j in 0..16 {
             out.push(q[j] | (q[j + 16] << 4));
         }
+    }
+    out
+}
+
+/// Q4_K: super-blocks of 256 values, 8 sub-blocks of 32.
+/// Block: d (f16), dmin (f16), scales+min (12 bytes, 6-bit each), qs (128 bytes).
+/// Value = d*sc_j*q - dmin*min_j, q in 0..15; low nibbles of a byte pair hold the
+/// even sub-block, high nibbles the odd one.
+pub fn quantize_q4_k(data: &[f32]) -> Vec<u8> {
+    assert_eq!(data.len() % 256, 0);
+    let mut out = Vec::with_capacity(data.len() / 256 * 144);
+    for blk in data.chunks(256) {
+        let mut rel_s = [0.0f32; 8];
+        let mut rel_m = [0.0f32; 8];
+        for j in 0..8 {
+            let x = &blk[j * 32..(j + 1) * 32];
+            let mut mn = f32::INFINITY;
+            let mut mx = f32::NEG_INFINITY;
+            for &v in x {
+                if v < mn {
+                    mn = v;
+                }
+                if v > mx {
+                    mx = v;
+                }
+            }
+            if mn > 0.0 {
+                mn = 0.0;
+            }
+            rel_s[j] = ((mx - mn) / 15.0).max(0.0);
+            rel_m[j] = (-mn).max(0.0);
+        }
+        let max_s = rel_s.iter().cloned().fold(0.0f32, f32::max);
+        let max_m = rel_m.iter().cloned().fold(0.0f32, f32::max);
+        // Round the block scales through f16 first: q is computed against the stored values.
+        let d = f16_to_f32(f32_to_f16(max_s / 63.0));
+        let dmin = f16_to_f32(f32_to_f16(max_m / 63.0));
+        let mut sc6 = [0u8; 8];
+        let mut m6 = [0u8; 8];
+        for j in 0..8 {
+            sc6[j] = if d > 0.0 { (rel_s[j] / d).round().clamp(0.0, 63.0) as u8 } else { 0 };
+            m6[j] = if dmin > 0.0 { (rel_m[j] / dmin).round().clamp(0.0, 63.0) as u8 } else { 0 };
+        }
+        let mut qs = [0u8; 128];
+        for j in 0..8 {
+            let deff = d * sc6[j] as f32;
+            let meff = dmin * m6[j] as f32;
+            let inv = if deff > 0.0 { 1.0 / deff } else { 0.0 };
+            let k = j / 2;
+            let x = &blk[j * 32..(j + 1) * 32];
+            for l in 0..32 {
+                let q = ((x[l] + meff) * inv).round().clamp(0.0, 15.0) as u8;
+                if j % 2 == 0 {
+                    qs[k * 32 + l] = (qs[k * 32 + l] & 0xf0) | q;
+                } else {
+                    qs[k * 32 + l] = (qs[k * 32 + l] & 0x0f) | (q << 4);
+                }
+            }
+        }
+        // Pack 6-bit scales/mins in the get_scale_min_k4 layout.
+        let mut packed = [0u8; 12];
+        for j in 0..4 {
+            packed[j] = (sc6[j] & 63) | ((sc6[j + 4] >> 4) << 6);
+            packed[j + 4] = (m6[j] & 63) | ((m6[j + 4] >> 4) << 6);
+        }
+        for j in 4..8 {
+            packed[j + 4] = (sc6[j] & 0xf) | ((m6[j] & 0xf) << 4);
+        }
+        out.extend_from_slice(&f32_to_f16(d).to_le_bytes());
+        out.extend_from_slice(&f32_to_f16(dmin).to_le_bytes());
+        out.extend_from_slice(&packed);
+        out.extend_from_slice(&qs);
+    }
+    out
+}
+
+/// Q6_K: super-blocks of 256 values, 16 sub-blocks of 16.
+/// Block: ql (128 bytes), qh (64 bytes), scales (16 x i8), d (f16).
+/// Value = d*sc_j*(q - 32), stored 6-bit unsigned u = q + 32 in 0..63.
+pub fn quantize_q6_k(data: &[f32]) -> Vec<u8> {
+    assert_eq!(data.len() % 256, 0);
+    let mut out = Vec::with_capacity(data.len() / 256 * 210);
+    for blk in data.chunks(256) {
+        let mut rel = [0.0f32; 16];
+        for j in 0..16 {
+            let x = &blk[j * 16..(j + 1) * 16];
+            let amax = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            rel[j] = amax / 31.0;
+        }
+        let max_rel = rel.iter().cloned().fold(0.0f32, f32::max);
+        let d = f16_to_f32(f32_to_f16(max_rel / 127.0));
+        let mut sc = [0i8; 16];
+        for j in 0..16 {
+            sc[j] = if d > 0.0 { (rel[j] / d).round().clamp(0.0, 127.0) as i8 } else { 0 };
+        }
+        let mut q = [0i8; 256];
+        for j in 0..16 {
+            let s = d * sc[j] as f32;
+            let inv = if s != 0.0 { 1.0 / s } else { 0.0 };
+            for l in 0..16 {
+                q[j * 16 + l] = (blk[j * 16 + l] * inv).round().clamp(-32.0, 31.0) as i8;
+            }
+        }
+        let mut ql = [0u8; 128];
+        let mut qh = [0u8; 64];
+        for g in 0..2 {
+            for l in 0..32 {
+                let v1 = (q[g * 128 + l] as i32 + 32) as u8;
+                let v2 = (q[g * 128 + 32 + l] as i32 + 32) as u8;
+                let v3 = (q[g * 128 + 64 + l] as i32 + 32) as u8;
+                let v4 = (q[g * 128 + 96 + l] as i32 + 32) as u8;
+                ql[g * 64 + l] = (v1 & 0xf) | ((v3 & 0xf) << 4);
+                ql[g * 64 + 32 + l] = (v2 & 0xf) | ((v4 & 0xf) << 4);
+                qh[g * 32 + l] = ((v1 >> 4) & 3)
+                    | (((v2 >> 4) & 3) << 2)
+                    | (((v3 >> 4) & 3) << 4)
+                    | (((v4 >> 4) & 3) << 6);
+            }
+        }
+        out.extend_from_slice(&ql);
+        out.extend_from_slice(&qh);
+        for j in 0..16 {
+            out.push(sc[j] as u8);
+        }
+        out.extend_from_slice(&f32_to_f16(d).to_le_bytes());
     }
     out
 }
@@ -1069,6 +1212,30 @@ mod tests {
         (0..s.len() / 2)
             .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn k_quant_roundtrip_quality() {
+        // Deterministic pseudo-random weights in the typical transformer range.
+        let mut st = 123456789u32;
+        let mut next = || {
+            st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((st >> 8) as f32 / 16777216.0 - 0.5) * 0.06
+        };
+        let data: Vec<f32> = (0..256 * 8).map(|_| next()).collect();
+        let rms = |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt();
+
+        let q4 = quantize_q4_k(&data);
+        assert_eq!(q4.len(), data.len() / 256 * 144);
+        let d4 = dequant(&q4, 0, data.len(), 12).unwrap();
+        let rel4 = (data.iter().zip(d4.iter()).map(|(a, b)| (a - b).powi(2)).sum::<f32>() / data.len() as f32).sqrt() / rms(&data);
+        assert!(rel4 < 0.12, "Q4_K relative rmse too high: {}", rel4);
+
+        let q6 = quantize_q6_k(&data);
+        assert_eq!(q6.len(), data.len() / 256 * 210);
+        let d6 = dequant(&q6, 0, data.len(), 14).unwrap();
+        let rel6 = (data.iter().zip(d6.iter()).map(|(a, b)| (a - b).powi(2)).sum::<f32>() / data.len() as f32).sqrt() / rms(&data);
+        assert!(rel6 < 0.04, "Q6_K relative rmse too high: {}", rel6);
     }
 
     /// One real Q5_K block produced by llama-quantize (gguf Python package reference).
