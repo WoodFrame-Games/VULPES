@@ -6,6 +6,7 @@
 /models/*.csv
 /models/*.txt
 /models/*.ids
+/models/corpus_ru/
 /models/teacher/
 *.ids
 *.log
