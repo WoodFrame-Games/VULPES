@@ -1,0 +1,514 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VULPES · мониторинг обучения</title>
+<style>
+  :root {
+    --bg: #070b16;
+    --bg2: #0b1222;
+    --card: #101a30;
+    --card2: #0d1527;
+    --line: #1e2c4a;
+    --text: #e6edf7;
+    --muted: #8496b5;
+    --cyan: #38bdf8;
+    --lime: #a3e635;
+    --amber: #fbbf24;
+    --rose: #fb7185;
+    --violet: #a78bfa;
+    --green: #34d399;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: radial-gradient(1200px 600px at 15% -10%, #14224a 0%, transparent 60%),
+                radial-gradient(1000px 500px at 110% 10%, #1b1440 0%, transparent 55%),
+                var(--bg);
+    color: var(--text);
+    font-family: 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif;
+    min-height: 100vh;
+    padding: 22px 26px 40px;
+  }
+  .wrap { max-width: 1380px; margin: 0 auto; }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 16px; flex-wrap: wrap; margin-bottom: 18px;
+  }
+  .brand { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; }
+  .brand h1 {
+    margin: 0; font-size: 26px; letter-spacing: 3px; font-weight: 800;
+    background: linear-gradient(90deg, #38bdf8, #a78bfa 60%, #f472b6);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  .brand .sub { color: var(--muted); font-size: 14px; }
+  .status-box { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 6px 14px; border-radius: 999px; font-size: 13px; font-weight: 600;
+    border: 1px solid var(--line); background: rgba(16, 26, 48, .8);
+    color: var(--muted);
+  }
+  .pill .dot { width: 9px; height: 9px; border-radius: 50%; background: #64748b; }
+  .pill.running { color: #d9f99d; border-color: rgba(163, 230, 53, .35); }
+  .pill.running .dot { background: var(--lime); box-shadow: 0 0 0 0 rgba(163,230,53,.7); animation: pulse 1.4s infinite; }
+  .pill.done { color: #bfdbfe; border-color: rgba(56, 189, 248, .35); }
+  .pill.done .dot { background: var(--cyan); }
+  @keyframes pulse {
+    0% { box-shadow: 0 0 0 0 rgba(163,230,53,.65); }
+    70% { box-shadow: 0 0 0 9px rgba(163,230,53,0); }
+    100% { box-shadow: 0 0 0 0 rgba(163,230,53,0); }
+  }
+  .conn { font-size: 12px; color: var(--muted); }
+  .conn.bad { color: var(--rose); }
+
+  .cards {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 14px; margin-bottom: 16px;
+  }
+  .card {
+    background: linear-gradient(180deg, rgba(18, 28, 52, .95), rgba(13, 21, 39, .95));
+    border: 1px solid var(--line); border-radius: 16px; padding: 16px 18px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, .25);
+    position: relative; overflow: hidden;
+  }
+  .card .label { font-size: 12px; text-transform: uppercase; letter-spacing: .09em; color: var(--muted); margin-bottom: 8px; }
+  .card .value { font-size: 30px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.1; }
+  .card .value small { font-size: 14px; font-weight: 500; color: var(--muted); margin-left: 4px; }
+  .card .sub { margin-top: 8px; font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .card .sub b { color: var(--text); font-weight: 600; }
+  .card.step { grid-column: span 2; }
+  .card.cyan .value { color: var(--cyan); }
+  .card.amber .value { color: var(--amber); }
+  .card.lime .value { color: var(--lime); }
+  .card.violet .value { color: var(--violet); }
+  .card.rose .value { color: var(--rose); }
+  .bar { height: 10px; border-radius: 999px; background: #0a1324; border: 1px solid var(--line); overflow: hidden; margin-top: 12px; }
+  .bar > i {
+    display: block; height: 100%; width: 0%;
+    background: linear-gradient(90deg, #38bdf8, #a78bfa);
+    transition: width .5s ease; border-radius: 999px;
+  }
+  .bar.lime > i { background: linear-gradient(90deg, #34d399, #a3e635); }
+  .progress-row { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin-top: 6px; font-variant-numeric: tabular-nums; }
+
+  .panel {
+    background: linear-gradient(180deg, rgba(18, 28, 52, .92), rgba(12, 20, 38, .92));
+    border: 1px solid var(--line); border-radius: 16px; padding: 16px 18px 14px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, .25); margin-bottom: 16px;
+  }
+  .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+  .panel-head h2 { margin: 0; font-size: 15px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: #cbd8ee; }
+  .legend { display: flex; gap: 16px; flex-wrap: wrap; font-size: 12.5px; color: var(--muted); }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .legend i { width: 14px; height: 3px; border-radius: 2px; display: inline-block; }
+  .legend i.dot { width: 8px; height: 8px; border-radius: 50%; }
+  .chart-wrap { position: relative; width: 100%; }
+  #lossChart { width: 100%; height: 360px; display: block; }
+  #lrChart { width: 100%; height: 150px; display: block; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1.25fr; gap: 16px; }
+  @media (max-width: 1000px) { .grid2 { grid-template-columns: 1fr; } .card.step { grid-column: span 1; } }
+  #tooltip {
+    position: absolute; pointer-events: none; display: none; z-index: 5;
+    background: rgba(8, 13, 26, .96); border: 1px solid #2b3d63; border-radius: 10px;
+    padding: 8px 10px; font-size: 12.5px; line-height: 1.5; color: var(--text);
+    box-shadow: 0 8px 24px rgba(0,0,0,.45); font-variant-numeric: tabular-nums; white-space: nowrap;
+  }
+  pre.log {
+    margin: 0; height: 205px; overflow: auto; background: #070d1a; border: 1px solid #17233d;
+    border-radius: 10px; padding: 10px 12px; font-family: Consolas, 'Cascadia Mono', monospace;
+    font-size: 12px; line-height: 1.5; color: #9fb2d1; white-space: pre-wrap; word-break: break-word;
+  }
+  pre.log .l-val { color: var(--amber); }
+  pre.log .l-ckpt { color: #7dd3fc; }
+  pre.log .l-done { color: var(--lime); font-weight: 600; }
+  pre.log .l-err { color: var(--rose); }
+  pre.log .l-dim { color: #5d6f8f; }
+  .paths { margin-top: 6px; font-size: 12px; color: #5d6f8f; font-family: Consolas, monospace; word-break: break-all; }
+  .empty { color: var(--muted); font-size: 13px; padding: 20px 0; text-align: center; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <h1>VULPES</h1>
+      <div class="sub">мониторинг обучения в реальном времени</div>
+    </div>
+    <div class="status-box">
+      <span id="statusPill" class="pill"><span class="dot"></span><span id="statusText">загрузка…</span></span>
+      <span id="conn" class="conn">подключение…</span>
+    </div>
+  </header>
+
+  <div class="cards">
+    <div class="card step cyan">
+      <div class="label">Шаг обучения</div>
+      <div class="value"><span id="stepNow">—</span><small>/ <span id="stepTotal">—</span></small></div>
+      <div class="bar"><i id="stepBar"></i></div>
+      <div class="progress-row"><span id="stepPct">0%</span><span id="stepEta">—</span></div>
+    </div>
+    <div class="card cyan">
+      <div class="label">Train loss</div>
+      <div class="value" id="trainLoss">—</div>
+      <div class="sub">ppl <b id="trainPpl">—</b> · среднее <b id="trainAvg">—</b></div>
+    </div>
+    <div class="card amber">
+      <div class="label">Val loss</div>
+      <div class="value" id="valLoss">—</div>
+      <div class="sub">ppl <b id="valPpl">—</b> · шаг <b id="valStep">—</b></div>
+    </div>
+    <div class="card lime">
+      <div class="label">Лучший val</div>
+      <div class="value" id="bestVal">—</div>
+      <div class="sub">ppl <b id="bestPpl">—</b> · шаг <b id="bestStep">—</b></div>
+    </div>
+    <div class="card violet">
+      <div class="label">Скорость</div>
+      <div class="value" id="speed">—<small>tok/s</small></div>
+      <div class="sub">прошло <b id="elapsed">—</b> · lr <b id="lrNow">—</b></div>
+    </div>
+    <div class="card rose" id="corpusCard" style="display:none">
+      <div class="label">Корпус учителя</div>
+      <div class="value" id="corpusTokens">—</div>
+      <div class="bar lime"><i id="corpusBar"></i></div>
+      <div class="progress-row"><span id="corpusStories">—</span><span id="corpusPct">—</span></div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <h2>Кривые обучения</h2>
+      <div class="legend">
+        <span><i style="background:rgba(56,189,248,.35)"></i>train loss</span>
+        <span><i style="background:#38bdf8"></i>train (скользящее среднее)</span>
+        <span><i class="dot" style="background:#fbbf24"></i>val loss</span>
+      </div>
+    </div>
+    <div class="chart-wrap">
+      <canvas id="lossChart"></canvas>
+      <div id="tooltip"></div>
+    </div>
+  </div>
+
+  <div class="grid2">
+    <div class="panel">
+      <div class="panel-head">
+        <h2>Learning rate</h2>
+        <div class="legend"><span><i style="background:#a78bfa"></i>lr по шагам</span></div>
+      </div>
+      <canvas id="lrChart"></canvas>
+    </div>
+    <div class="panel">
+      <div class="panel-head">
+        <h2>Журнал обучения</h2>
+        <div class="legend"><span id="logAge">—</span></div>
+      </div>
+      <pre class="log" id="logTail"></pre>
+    </div>
+  </div>
+  <div class="paths" id="paths"></div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const fmt = (v, d = 4) => (v === null || v === undefined || Number.isNaN(v)) ? '—' : Number(v).toFixed(d);
+const fmtInt = v => (v === null || v === undefined) ? '—' : Math.round(v).toLocaleString('ru-RU');
+const fmtDuration = s => {
+  if (!isFinite(s) || s < 0) return '—';
+  s = Math.round(s);
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  if (h > 0) return `${h} ч ${m} мин`;
+  if (m > 0) return `${m} мин ${sec} с`;
+  return `${sec} с`;
+};
+const fmtLr = v => (v === null || v === undefined) ? '—' : Number(v).toExponential(2).replace('e-', 'e−');
+
+let state = null;
+let lossGeom = null;
+
+function pill(kind, text) {
+  const p = $('statusPill');
+  p.className = 'pill' + (kind ? ' ' + kind : '');
+  $('statusText').textContent = text;
+}
+
+function setupCanvas(canvas) {
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  const w = Math.max(200, rect.width), h = Math.max(80, rect.height);
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  return { ctx, w, h };
+}
+
+function niceRange(min, max) {
+  if (!isFinite(min) || !isFinite(max)) return [0, 1];
+  if (min === max) { min -= 1; max += 1; }
+  const span = max - min;
+  return [min - span * 0.08, max + span * 0.08];
+}
+
+function drawAxes(ctx, w, h, pad, xmin, xmax, ymin, ymax, xFmt, yFmt, steps = 5) {
+  ctx.font = '11px Consolas, monospace';
+  ctx.textBaseline = 'middle';
+  const plotW = w - pad.left - pad.right, plotH = h - pad.top - pad.bottom;
+  const X = x => pad.left + (x - xmin) / Math.max(1e-9, xmax - xmin) * plotW;
+  const Y = y => pad.top + (1 - (y - ymin) / Math.max(1e-9, ymax - ymin)) * plotH;
+  ctx.lineWidth = 1;
+  for (let i = 0; i <= steps; i++) {
+    const yv = ymin + (ymax - ymin) * i / steps;
+    const py = Math.round(Y(yv)) + 0.5;
+    ctx.strokeStyle = i === 0 ? '#2a3b5e' : 'rgba(38, 54, 88, 0.55)';
+    ctx.beginPath(); ctx.moveTo(pad.left, py); ctx.lineTo(w - pad.right, py); ctx.stroke();
+    ctx.fillStyle = '#7185a6'; ctx.textAlign = 'right';
+    ctx.fillText(yFmt(yv), pad.left - 8, py);
+  }
+  for (let i = 0; i <= steps; i++) {
+    const xv = xmin + (xmax - xmin) * i / steps;
+    const px = Math.round(X(xv)) + 0.5;
+    ctx.strokeStyle = 'rgba(38, 54, 88, 0.35)';
+    ctx.beginPath(); ctx.moveTo(px, pad.top); ctx.lineTo(px, h - pad.bottom); ctx.stroke();
+    ctx.fillStyle = '#7185a6'; ctx.textAlign = i === 0 ? 'left' : (i === steps ? 'right' : 'center');
+    ctx.fillText(xFmt(xv), px, h - pad.bottom + 13);
+  }
+  return { X, Y, plotW, plotH };
+}
+
+function drawLossChart(rows, target) {
+  const canvas = $('lossChart');
+  const { ctx, w, h } = setupCanvas(canvas);
+  const pad = { left: 54, right: 18, top: 14, bottom: 30 };
+  const train = rows.filter(r => r[1] !== null && r[1] !== undefined).map(r => [r[0], r[1]]);
+  const vals = rows.filter(r => r[3] !== null && r[3] !== undefined).map(r => [r[0], r[3]]);
+  if (train.length === 0) {
+    lossGeom = null;
+    ctx.fillStyle = '#7f92b2'; ctx.font = '14px Segoe UI, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('жду данные обучения… (CSV-лог пока пуст)', w / 2, h / 2);
+    return;
+  }
+  // moving average
+  const win = Math.max(5, Math.round(train.length / 60));
+  const avg = [];
+  let acc = 0;
+  for (let i = 0; i < train.length; i++) {
+    acc += train[i][1];
+    if (i >= win) acc -= train[i - win][1];
+    avg.push([train[i][0], acc / Math.min(i + 1, win)]);
+  }
+  const xmin = 0, xmax = Math.max(target || 0, train[train.length - 1][0], 1);
+  let ymin = Infinity, ymax = -Infinity;
+  for (const p of train) { ymin = Math.min(ymin, p[1]); ymax = Math.max(ymax, p[1]); }
+  for (const p of vals) { ymin = Math.min(ymin, p[1]); ymax = Math.max(ymax, p[1]); }
+  [ymin, ymax] = niceRange(ymin, ymax);
+  const g = drawAxes(ctx, w, h, pad, xmin, xmax, ymin, ymax, x => String(Math.round(x)), y => y.toFixed(2), 5);
+  lossGeom = { pad, xmin, xmax, ymin, ymax, X: g.X, Y: g.Y, rows, target, w, h };
+
+  const path = (pts) => {
+    ctx.beginPath();
+    pts.forEach((p, i) => { const x = g.X(p[0]), y = g.Y(p[1]); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
+  };
+  // raw train
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.22)';
+  ctx.lineWidth = 1;
+  path(train); ctx.stroke();
+  // moving average with glow
+  ctx.save();
+  ctx.shadowColor = 'rgba(56, 189, 248, 0.55)'; ctx.shadowBlur = 8;
+  ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 2.2; ctx.lineJoin = 'round';
+  path(avg); ctx.stroke();
+  ctx.restore();
+  // val
+  if (vals.length) {
+    ctx.strokeStyle = 'rgba(251, 191, 36, 0.75)'; ctx.lineWidth = 1.5;
+    path(vals); ctx.stroke();
+    for (const p of vals) {
+      const x = g.X(p[0]), y = g.Y(p[1]);
+      ctx.beginPath(); ctx.arc(x, y, 4, 0, Math.PI * 2);
+      ctx.fillStyle = '#0b1222'; ctx.fill();
+      ctx.lineWidth = 2; ctx.strokeStyle = '#fbbf24'; ctx.stroke();
+    }
+    // best val ring
+    const best = vals.reduce((a, b) => (a[1] <= b[1] ? a : b));
+    const bx = g.X(best[0]), by = g.Y(best[1]);
+    ctx.beginPath(); ctx.arc(bx, by, 7.5, 0, Math.PI * 2);
+    ctx.strokeStyle = '#a3e635'; ctx.lineWidth = 1.6; ctx.stroke();
+    ctx.fillStyle = '#a3e635'; ctx.font = '11px Consolas, monospace'; ctx.textAlign = 'left';
+    ctx.fillText('best ' + best[1].toFixed(3), Math.min(bx + 11, w - pad.right - 70), by - 9);
+  }
+  // current train value label at right edge
+  const last = train[train.length - 1];
+  const lx = g.X(last[0]), ly = g.Y(last[1]);
+  ctx.beginPath(); ctx.arc(lx, ly, 3.2, 0, Math.PI * 2); ctx.fillStyle = '#38bdf8'; ctx.fill();
+}
+
+function drawLrChart(rows) {
+  const canvas = $('lrChart');
+  const { ctx, w, h } = setupCanvas(canvas);
+  const pad = { left: 54, right: 16, top: 12, bottom: 26 };
+  if (!rows.length) {
+    ctx.fillStyle = '#7f92b2'; ctx.font = '13px Segoe UI, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('нет данных', w / 2, h / 2);
+    return;
+  }
+  const pts = rows.filter(r => r[2] !== null && r[2] !== undefined).map(r => [r[0], r[2]]);
+  if (!pts.length) {
+    ctx.fillStyle = '#7f92b2'; ctx.font = '13px Segoe UI, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('нет данных', w / 2, h / 2);
+    return;
+  }
+  const xmin = 0, xmax = Math.max(1, pts[pts.length - 1][0]);
+  let ymin = Math.min(...pts.map(p => p[1])), ymax = Math.max(...pts.map(p => p[1]));
+  if (ymin === ymax) { ymin *= 0.9; ymax = ymax * 1.1 + 1e-9; }
+  const g = drawAxes(ctx, w, h, pad, xmin, xmax, ymin, ymax,
+    x => String(Math.round(x)), y => y.toExponential(1), 3);
+  ctx.beginPath();
+  pts.forEach((p, i) => { const x = g.X(p[0]), y = g.Y(p[1]); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
+  ctx.strokeStyle = '#a78bfa'; ctx.lineWidth = 2; ctx.lineJoin = 'round'; ctx.stroke();
+}
+
+function onHover(ev) {
+  const tip = $('tooltip');
+  if (!lossGeom || !state || !state.rows.length) { tip.style.display = 'none'; return; }
+  const canvas = $('lossChart');
+  const rect = canvas.getBoundingClientRect();
+  const mx = ev.clientX - rect.left, my = ev.clientY - rect.top;
+  const g = lossGeom;
+  if (mx < g.pad.left || mx > g.w - g.pad.right) { tip.style.display = 'none'; return; }
+  const step = g.xmin + (mx - g.pad.left) / g.plotW * (g.xmax - g.xmin);
+  let best = null, bd = Infinity;
+  for (const r of g.rows) { if (r[1] === null && r[3] === null) continue; const d = Math.abs(r[0] - step); if (d < bd) { bd = d; best = r; } }
+  if (!best || bd > (g.xmax - g.xmin) / 50 + 2) { tip.style.display = 'none'; return; }
+  tip.style.display = 'block';
+  let html = `<b>шаг ${best[0]}</b>`;
+  if (best[1] !== null && best[1] !== undefined) html += `<br>train loss: <span style="color:#38bdf8">${fmt(best[1], 4)}</span> (ppl ${fmt(Math.exp(best[1]), 1)})`;
+  if (best[3] !== null && best[3] !== undefined) html += `<br>val loss: <span style="color:#fbbf24">${fmt(best[3], 4)}</span> (ppl ${fmt(Math.exp(best[3]), 1)})`;
+  if (best[2] !== null && best[2] !== undefined) html += `<br><span style="color:#8496b5">lr ${fmtLr(best[2])}</span>`;
+  tip.innerHTML = html;
+  const tw = tip.offsetWidth, th = tip.offsetHeight;
+  tip.style.left = Math.min(mx + 16, rect.width - tw - 8) + 'px';
+  tip.style.top = Math.max(4, my - th - 10) + 'px';
+}
+
+function renderLog(tail) {
+  const el = $('logTail');
+  const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+  el.innerHTML = tail.map(line => {
+    let cls = '';
+    if (line.startsWith('val ') || line.includes('  val  ')) cls = 'l-val';
+    else if (line.startsWith('checkpoint:')) cls = 'l-ckpt';
+    else if (line.startsWith('done:') || line.includes('interrupted')) cls = 'l-done';
+    else if (line.toLowerCase().includes('error') || line.startsWith('warning:')) cls = 'l-err';
+    else if (line.startsWith('resumed') || line.startsWith('data:') || line.startsWith('model:') || line.startsWith('resume:') || line.startsWith('[minerva]')) cls = 'l-dim';
+    const span = document.createElement('span');
+    span.className = cls;
+    span.textContent = line + '\n';
+    return span.outerHTML;
+  }).join('');
+  if (nearBottom) el.scrollTop = el.scrollHeight;
+}
+
+function render(s) {
+  state = s;
+  const log = s.log, rows = s.rows || [], corpus = s.corpus;
+  $('paths').textContent = `CSV: ${s.csv.path}   ·   журнал: ${s.log.path}` + (corpus ? `   ·   корпус: ${corpus.path}` : '');
+
+  // status
+  if (log.status === 'running') pill('running', 'обучается');
+  else if (log.status === 'done') pill('done', 'обучение завершено');
+  else if (log.exists) pill('', 'нет активности');
+  else pill('', 'журнал не найден');
+
+  // step card
+  const cur = log.step ?? (rows.length ? rows[rows.length - 1][0] : null);
+  const target = log.target ?? null;
+  $('stepNow').textContent = cur !== null ? fmtInt(cur) : '—';
+  $('stepTotal').textContent = target !== null ? fmtInt(target) : '—';
+  const pct = (cur !== null && target) ? Math.max(0, Math.min(100, cur / target * 100)) : 0;
+  $('stepBar').style.width = pct + '%';
+  $('stepPct').textContent = (cur !== null && target) ? pct.toFixed(1) + '%' : (cur !== null ? 'шаг ' + cur : '—');
+  // ETA from last two step log entries
+  let eta = '—';
+  const steps = log.steps || [];
+  if (log.status === 'done') eta = 'готово';
+  else if (steps.length >= 2 && target) {
+    const a = steps[steps.length - 2], b = steps[steps.length - 1];
+    const ds = b[0] - a[0], dt = b[1] - a[1];
+    if (ds > 0 && dt > 0) eta = 'осталось ~ ' + fmtDuration(dt / ds * Math.max(0, target - b[0]));
+  }
+  $('stepEta').textContent = eta;
+
+  // train / val / best from the unified series (live log, or CSV when no log)
+  const trainRows = rows.filter(r => r[1] !== null && r[1] !== undefined);
+  if (trainRows.length) {
+    const last = trainRows[trainRows.length - 1];
+    const w20 = trainRows.slice(-20);
+    const avg = w20.reduce((a, r) => a + r[1], 0) / w20.length;
+    $('trainLoss').textContent = fmt(last[1], 4);
+    $('trainPpl').textContent = fmt(Math.exp(last[1]), 1);
+    $('trainAvg').textContent = fmt(avg, 4);
+    const valRows = rows.filter(r => r[3] !== null && r[3] !== undefined);
+    if (valRows.length) {
+      const v = valRows[valRows.length - 1];
+      const best = valRows.reduce((a, b) => (a[3] <= b[3] ? a : b));
+      $('valLoss').textContent = fmt(v[3], 4);
+      $('valPpl').textContent = fmt(Math.exp(v[3]), 1);
+      $('valStep').textContent = v[0];
+      $('bestVal').textContent = fmt(best[3], 4);
+      $('bestPpl').textContent = fmt(Math.exp(best[3]), 1);
+      $('bestStep').textContent = best[0];
+    } else {
+      ['valLoss', 'valPpl', 'valStep', 'bestVal', 'bestPpl', 'bestStep'].forEach(id => $(id).textContent = '—');
+    }
+    const lrRows = rows.filter(r => r[2] !== null && r[2] !== undefined);
+    $('lrNow').textContent = lrRows.length ? fmtLr(lrRows[lrRows.length - 1][2]) : '—';
+  } else {
+    ['trainLoss', 'trainPpl', 'trainAvg', 'valLoss', 'valPpl', 'valStep', 'bestVal', 'bestPpl', 'bestStep', 'bestVal', 'lrNow'].forEach(id => $(id).textContent = '—');
+  }
+  $('speed').innerHTML = (log.tok_s !== null && log.tok_s !== undefined ? fmtInt(log.tok_s) : '—') + '<small>tok/s</small>';
+  $('elapsed').textContent = log.seconds !== null && log.seconds !== undefined ? fmtDuration(log.seconds) : '—';
+  $('logAge').textContent = log.exists ? `обновлён ${log.age_s < 2 ? 'только что' : Math.round(log.age_s) + ' с назад'}` : 'файл не найден';
+
+  // corpus
+  if (corpus) {
+    $('corpusCard').style.display = '';
+    $('corpusTokens').textContent = fmtInt(corpus.tokens);
+    $('corpusStories').textContent = fmtInt(corpus.stories) + ' историй' + (corpus.age_s < 60 ? ' · растёт' : '');
+    const cp = corpus.target ? Math.min(100, corpus.tokens / corpus.target * 100) : 0;
+    $('corpusBar').style.width = cp + '%';
+    $('corpusPct').textContent = corpus.target ? (cp.toFixed(1) + '% из ' + fmtInt(corpus.target)) : (corpus.age_s < 60 ? 'активен' : 'ожидание');
+  }
+
+  drawLossChart(rows, target);
+  drawLrChart(rows);
+  renderLog(log.tail || []);
+}
+
+async function poll() {
+  try {
+    const r = await fetch('/api/state', { cache: 'no-store' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const s = await r.json();
+    render(s);
+    $('conn').textContent = 'обновлено ' + new Date().toLocaleTimeString('ru-RU');
+    $('conn').className = 'conn';
+  } catch (e) {
+    $('conn').textContent = 'нет связи с сервером мониторинга';
+    $('conn').className = 'conn bad';
+  }
+  setTimeout(poll, 1000);
+}
+
+$('lossChart').addEventListener('mousemove', onHover);
+$('lossChart').addEventListener('mouseleave', () => { $('tooltip').style.display = 'none'; });
+window.addEventListener('resize', () => { if (state) { drawLossChart(state.rows || [], state.log.target); drawLrChart(state.rows || []); } });
+poll();
+</script>
+</body>
+</html>

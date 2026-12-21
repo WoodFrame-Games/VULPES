@@ -1,5 +1,6 @@
 //! VULPES command line: tokenizer, train, distill, generate, export-gguf, inspect.
 
+mod dashboard;
 mod grammar;
 mod server;
 
@@ -75,6 +76,7 @@ fn main() {
         "bench" => bench_cmd(&argv[1..]),
         "corpus" => corpus_cmd(&argv[1..]),
         "test-server" => test_server_cmd(&argv[1..]),
+        "dashboard" => dashboard_cmd(&argv[1..]),
         "dump-tensor" => dump_tensor_cmd(&argv[1..]),
         "help" | "--help" | "-h" => help(),
         other => die(format!("unknown command '{}' (try: vulpes help)", other)),
@@ -167,6 +169,9 @@ fn help() {
       --val-out models/teacher_val.txt --val-count 40
   vulpes corpus fetch-ru --mb 2.0 --out models/corpus_ru.txt
   vulpes test-server [base_url]  (HTTP API smoke test for a running `vulpes serve`)
+  vulpes dashboard [--csv models/stories_cont.csv] [--log models/stories_cont.log] \
+      [--corpus teacher.jsonl --corpus-target 1000000] [--port 8088] [--open]
+      (live training dashboard on http://127.0.0.1:8088: cards, loss/lr charts, log tail)
 
 Model shape comes from flags or --config <k=v file>:
   --dim 256 --layers 4 --heads 8 --kv-heads 4 --ffn 704 --ctx 256
@@ -581,6 +586,22 @@ fn test_server_cmd(argv: &[String]) {
         .or_else(|| a.get("url").map(|s| s.to_string()))
         .unwrap_or_else(|| "http://127.0.0.1:8080".into());
     if let Err(e) = vulpes_corpus::run_server_smoke(&base) {
+        die(e);
+    }
+}
+
+fn dashboard_cmd(argv: &[String]) {
+    let a = Args::parse(argv);
+    let cfg = dashboard::DashConfig {
+        csv: PathBuf::from(a.get("csv").unwrap_or("models/stories_cont.csv")),
+        log: PathBuf::from(a.get("log").unwrap_or("models/stories_cont.log")),
+        corpus: a.get("corpus").map(PathBuf::from),
+        corpus_target: a.u("corpus-target", 0) as u64,
+        host: a.get("host").unwrap_or("127.0.0.1").to_string(),
+        port: a.u("port", 8088) as u16,
+        open: a.has("open"),
+    };
+    if let Err(e) = dashboard::serve(cfg) {
         die(e);
     }
 }
