@@ -81,6 +81,19 @@ impl Dataset {
         Ok(Self::from_tokens_masked(&tokens, &masks, ctx))
     }
 
+    /// Load pre-tokenized ids (u32 LE) produced by `vulpes tokenizer encode-file` (plain LM loss).
+    pub fn load_ids(path: &Path, ctx: usize) -> io::Result<Self> {
+        let bytes = fs::read(path)?;
+        if bytes.len() % 4 != 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "token file size is not a multiple of 4"));
+        }
+        let tokens: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        Ok(Self::from_tokens(&tokens, ctx))
+    }
+
     pub fn load_text(path: &Path, tok: &Tokenizer, ctx: usize) -> io::Result<Self> {
         let text = fs::read_to_string(path)?;
         let mut tokens = tok.encode(&text);

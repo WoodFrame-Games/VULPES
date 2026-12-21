@@ -3,6 +3,7 @@ pub mod autograd;
 pub mod ops;
 pub mod pool;
 pub mod rng;
+pub mod rope_table;
 pub mod simd;
 pub mod tensor;
 

@@ -193,19 +193,22 @@ pub fn embedding(w: &Tensor, ids: &[u32]) -> Tensor {
 }
 
 /// RoPE over x [H, T, D] with positions pos0..pos0+T. Half-split rotation (llama layout).
+/// cos/sin come from the cached table (`rope_table`), no sin_cos/powf per element.
 pub fn rope(x: &Tensor, base: f32, pos0: usize) -> Tensor {
     assert_eq!(x.ndim(), 3);
     let (h, t, d) = (x.shape[0], x.shape[1], x.shape[2]);
     assert!(d % 2 == 0, "rope: head dim must be even");
     let half = d / 2;
     let mut y = x.clone();
+    let mut guard = crate::rope_table::cache();
+    let tbl = guard.table(base, d, pos0 + t);
     for hi in 0..h {
         for ti in 0..t {
             let base_off = (hi * t + ti) * d;
-            let pos = (pos0 + ti) as f32;
+            let (cs, sn) = tbl.cos_sin(pos0 + ti);
             for i in 0..half {
-                let theta = base.powf(-2.0 * i as f32 / d as f32) * pos;
-                let (s, c) = theta.sin_cos();
+                let c = cs[i];
+                let s = sn[i];
                 let x0 = x.data[base_off + i];
                 let x1 = x.data[base_off + i + half];
                 y.data[base_off + i] = x0 * c - x1 * s;

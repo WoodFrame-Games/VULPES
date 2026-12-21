@@ -346,13 +346,15 @@ impl Ctx {
                 let (h, t, d) = (xd.shape[0], xd.shape[1], xd.shape[2]);
                 let half = d / 2;
                 let mut dx = Tensor::zeros(&xd.shape);
+                let mut guard = crate::rope_table::cache();
+                let tbl = guard.table(*base, d, *pos0 + t);
                 for hi in 0..h {
                     for ti in 0..t {
                         let off = (hi * t + ti) * d;
-                        let pos = (*pos0 + ti) as f32;
+                        let (cs, sn) = tbl.cos_sin(*pos0 + ti);
                         for i in 0..half {
-                            let theta = base.powf(-2.0 * i as f32 / d as f32) * pos;
-                            let (s, c) = theta.sin_cos();
+                            let c = cs[i];
+                            let s = sn[i];
                             let g0 = g.data[off + i];
                             let g1 = g.data[off + i + half];
                             dx.data[off + i] = g0 * c + g1 * s;

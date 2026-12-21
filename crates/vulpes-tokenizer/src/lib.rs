@@ -256,28 +256,39 @@ impl Tokenizer {
         self.specials.iter().find(|(n, _)| n == name).map(|(_, id)| *id)
     }
 
-    pub fn encode_plain(&self, text: &str) -> Vec<u32> {
-        let mut out = Vec::new();
-        for chunk in split_chunks(text) {
-            let mut ids: Vec<u32> = chunk.as_bytes().iter().map(|b| *b as u32).collect();
-            loop {
-                let mut best: Option<(usize, (u32, u32))> = None;
-                for i in 0..ids.len().saturating_sub(1) {
-                    let pair = (ids[i], ids[i + 1]);
-                    if let Some(&rank) = self.ranks.get(&pair) {
-                        if best.map_or(true, |(br, _)| rank < br) {
-                            best = Some((rank, pair));
-                        }
+    fn bpe_word(&self, chunk: &[u8]) -> Vec<u32> {
+        let mut ids: Vec<u32> = chunk.iter().map(|b| *b as u32).collect();
+        loop {
+            let mut best: Option<(usize, (u32, u32))> = None;
+            for i in 0..ids.len().saturating_sub(1) {
+                let pair = (ids[i], ids[i + 1]);
+                if let Some(&rank) = self.ranks.get(&pair) {
+                    if best.map_or(true, |(br, _)| rank < br) {
+                        best = Some((rank, pair));
                     }
                 }
-                let (_, pair) = match best {
-                    Some(v) => v,
-                    None => break,
-                };
-                let new_id = 256 + self.merges.iter().position(|m| *m == pair).unwrap() as u32;
-                apply_merge(&mut ids, pair, new_id);
             }
-            out.extend(ids);
+            let (rank, pair) = match best {
+                Some(v) => v,
+                None => break,
+            };
+            apply_merge(&mut ids, pair, 256 + rank as u32);
+        }
+        ids
+    }
+
+    pub fn encode_plain(&self, text: &str) -> Vec<u32> {
+        let mut out = Vec::with_capacity(text.len() / 2 + 8);
+        // Repeated words are encoded once per call (corpora have heavy word repetition).
+        let mut cache: HashMap<String, Vec<u32>> = HashMap::new();
+        for chunk in split_chunks(text) {
+            if let Some(ids) = cache.get(&chunk) {
+                out.extend_from_slice(ids);
+                continue;
+            }
+            let ids = self.bpe_word(chunk.as_bytes());
+            out.extend_from_slice(&ids);
+            cache.insert(chunk, ids);
         }
         out
     }

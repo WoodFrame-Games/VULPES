@@ -101,6 +101,8 @@ fn help() {
   vulpes tokenizer train --data <txt> --vocab 1024 --out models/ru.vbt
   vulpes tokenizer encode  --tokenizer models/ru.vbt --text "Привет"
   vulpes tokenizer decode  --tokenizer models/ru.vbt --ids 12,44,90
+  vulpes tokenizer encode-file --tokenizer models/ru.vbt --input corpus.txt --output corpus.ids
+  vulpes train --tokens corpus.ids ...            (pre-tokenized corpus, plain LM loss)
   vulpes train   --data data/ru_chat.txt --tokenizer models/ru.vbt --out models/tiny-ru.vpm
   vulpes distill --teacher models/teacher.gguf --data data/ru_chat.txt \
                  --tokenizer models/ru.vbt --out models/tiny-ru.vpm --alpha 0.7
@@ -160,6 +162,33 @@ fn tokenizer_cmd(argv: &[String]) {
             let tok = load_tok(&a.req("tokenizer"));
             let ids: Vec<u32> = a.req("ids").split(',').filter_map(|x| x.trim().parse().ok()).collect();
             println!("{}", tok.decode(&ids));
+        }
+        "encode-file" => {
+            let tok = load_tok(&a.req("tokenizer"));
+            let input = a.req("input");
+            let out = a.req("output");
+            let text = std::fs::read_to_string(&input).unwrap_or_else(|e| die(format!("{}: {}", input, e)));
+            let t0 = Instant::now();
+            let ids = tok.encode(&text);
+            let mut bytes = Vec::with_capacity(ids.len() * 4);
+            for id in &ids {
+                bytes.extend_from_slice(&id.to_le_bytes());
+            }
+            if let Some(dir) = Path::new(&out).parent() {
+                if !dir.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+            }
+            std::fs::write(&out, &bytes).unwrap_or_else(|e| die(format!("{}: {}", out, e)));
+            let secs = t0.elapsed().as_secs_f32().max(1e-6);
+            eprintln!(
+                "encoded {} chars -> {} tokens in {:.2}s ({:.2} MB/s) -> {}",
+                text.len(),
+                ids.len(),
+                secs,
+                text.len() as f64 / 1e6 / secs as f64,
+                out
+            );
         }
         "vocab" => {
             let tok = load_tok(&a.req("tokenizer"));
@@ -273,6 +302,11 @@ impl<'a> CfgSrc<'a> {
 // ---------------------------------------------------------------------------
 
 fn load_dataset(a: &Args, tok: &Tokenizer, ctx_len: usize, mask_prompt: bool) -> Dataset {
+    // Pre-tokenized corpus: `vulpes tokenizer encode-file` -> u32 LE ids (plain LM loss).
+    if let Some(tp) = a.get("tokens") {
+        return Dataset::load_ids(Path::new(tp), ctx_len)
+            .unwrap_or_else(|e| die(format!("tokens {}: {}", tp, e)));
+    }
     let data = a.req("data");
     let path = Path::new(&data);
     let mut ds = if a.has("text") {

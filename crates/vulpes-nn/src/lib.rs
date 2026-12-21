@@ -473,6 +473,10 @@ impl KvCache {
         let keep = self.len - drop;
         let hd = self.head_dim;
         let max_len = self.max_len;
+        // Rotation by -drop: cos/sin for `drop` from the shared RoPE table, sin negated.
+        let mut guard = vulpes_core::rope_table::cache();
+        let tbl = guard.table(rope_base, hd, drop + 1);
+        let (cs, sn) = tbl.cos_sin(drop);
         for li in 0..self.n_layers {
             let k = &mut self.k[li];
             let v = &mut self.v[li];
@@ -487,7 +491,7 @@ impl KvCache {
                 v.copy_within(src..src + keep * hd, dst);
                 for j in 0..keep {
                     let off = base + j * hd;
-                    rope_rotate_in_place(&mut k[off..off + hd], rope_base, -(drop as f32));
+                    rotate_half_split(&mut k[off..off + hd], cs, sn, true);
                 }
             }
         }
@@ -503,13 +507,12 @@ impl KvCache {
     }
 }
 
-/// In-place half-split RoPE rotation by `delta` positions (same layout as `ops::rope`).
-fn rope_rotate_in_place(x: &mut [f32], base: f32, delta: f32) {
-    let d = x.len();
-    let half = d / 2;
+/// In-place half-split RoPE rotation of one head vector using table entries (cs, sn).
+fn rotate_half_split(x: &mut [f32], cs: &[f32], sn: &[f32], negate_sin: bool) {
+    let half = x.len() / 2;
     for i in 0..half {
-        let theta = base.powf(-2.0 * i as f32 / d as f32) * delta;
-        let (s, c) = theta.sin_cos();
+        let c = cs[i];
+        let s = if negate_sin { -sn[i] } else { sn[i] };
         let x0 = x[i];
         let x1 = x[i + half];
         x[i] = x0 * c - x1 * s;
