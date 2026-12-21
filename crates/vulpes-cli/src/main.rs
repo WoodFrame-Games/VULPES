@@ -407,7 +407,7 @@ fn generate_cmd(argv: &[String]) {
         let logits = r.logits(window);
         let recent = &ids[ids.len().saturating_sub(32)..];
         let next = sample(&logits, temp, top_k, recent, penalty, &mut rng);
-        if next == tok.eos {
+        if next == tok.eos || tok.is_special(next) {
             break;
         }
         ids.push(next);
@@ -476,7 +476,7 @@ fn chat_cmd(argv: &[String]) {
             let logits = r.logits(window);
             let recent = &ids[ids.len().saturating_sub(32)..];
             let next = sample(&logits, temp, top_k, recent, 1.15, &mut rng);
-            if next == tok.eos {
+            if next == tok.eos || tok.is_special(next) {
                 break;
             }
             ids.push(next);

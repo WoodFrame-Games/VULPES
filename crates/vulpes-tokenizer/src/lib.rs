@@ -166,6 +166,10 @@ impl Tokenizer {
         self.tokens.len()
     }
 
+    pub fn is_special(&self, id: u32) -> bool {
+        self.specials.iter().any(|(_, sid)| *sid == id)
+    }
+
     pub fn special_id(&self, name: &str) -> Option<u32> {
         self.specials.iter().find(|(n, _)| n == name).map(|(_, id)| *id)
     }
