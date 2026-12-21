@@ -8,8 +8,8 @@ use std::time::Instant;
 
 use vulpes_core::{Ctx, Rng};
 use vulpes_data::Dataset;
-use vulpes_gguf::{llama_meta, model_tensors, read_gguf, write_gguf, MetaValue};
-use vulpes_nn::{sample, Llama, LlamaConfig};
+use vulpes_gguf::{ggml_type_name, llama_meta, model_tensors, read_gguf, write_gguf, MetaValue};
+use vulpes_nn::{sample, KvCache, Llama, LlamaConfig, SampleOpts};
 use vulpes_tokenizer::Tokenizer;
 use vulpes_train::{train, Teacher, TrainConfig};
 
@@ -27,6 +27,7 @@ fn main() {
         "chat" => chat_cmd(&argv[1..]),
         "export-gguf" => export_cmd(&argv[1..]),
         "inspect" => inspect_cmd(&argv[1..]),
+        "dump-tensor" => dump_tensor_cmd(&argv[1..]),
         "help" | "--help" | "-h" => help(),
         other => die(format!("unknown command '{}' (try: vulpes help)", other)),
     }
@@ -108,6 +109,7 @@ fn help() {
 Model shape comes from flags or --config <k=v file>:
   --dim 256 --layers 4 --heads 8 --kv-heads 4 --ffn 704 --ctx 256
 Training: --steps 600 --batch 8 --lr 3e-3 --warmup 50 --seed 1337 --alpha 0 --temp 2
+Sampling: --temp 0.8 --top-k 40 --top-p 0.95 --min-p 0 --penalty 1.15 --seed 42
 Export:   --f32 (default is F16)
 "#
     );
@@ -327,7 +329,6 @@ fn distill_cmd(argv: &[String]) {
     );
 
     let mcfg = src.model(tok.vocab_size());
-    let ds = load_dataset(&a, &tok, mcfg.ctx_len);
     let mut c = Ctx::new();
     let mut rng = Rng::new(src.u("seed", 1337) as u64);
     let model = if let Some(p) = a.get("student") {
@@ -342,7 +343,16 @@ fn distill_cmd(argv: &[String]) {
         eprintln!("student: fresh, {:.2}M params", mcfg.n_params() as f64 / 1e6);
         m
     };
-    let tcfg_train = src.train_cfg(model.cfg.ctx_len);
+    // Teacher logits are needed for every training token: never exceed its context.
+    let train_ctx = model.cfg.ctx_len.min(tcfg.ctx_len);
+    if train_ctx < model.cfg.ctx_len {
+        eprintln!(
+            "note: teacher ctx {} < student ctx {}, training with ctx {}",
+            tcfg.ctx_len, model.cfg.ctx_len, train_ctx
+        );
+    }
+    let ds = load_dataset(&a, &tok, train_ctx);
+    let tcfg_train = src.train_cfg(train_ctx);
     let alpha = if tcfg_train.distill_alpha > 0.0 { tcfg_train.distill_alpha } else { 0.5 };
     eprintln!("distillation: alpha={} temp={}", alpha, tcfg_train.distill_temp);
     let mut teacher = Teacher { model: &tmodel, ctx: &mut tctx, n_params: tn };
@@ -359,7 +369,6 @@ fn distill_cmd(argv: &[String]) {
 struct Runner {
     model: Llama,
     ctx: Ctx,
-    n_params: usize,
 }
 
 impl Runner {
@@ -375,13 +384,63 @@ impl Runner {
         } else {
             Llama::load(&mut ctx, p).unwrap_or_else(|e| die(format!("{}: {}", model_path, e)))
         };
-        let n = ctx.len();
-        Self { model, ctx, n_params: n }
+        Self { model, ctx }
     }
+}
 
-    fn logits(&mut self, tokens: &[u32]) -> Vec<f32> {
-        self.model.logits_last(&mut self.ctx, tokens, self.n_params)
+fn sample_opts(a: &Args) -> SampleOpts {
+    SampleOpts {
+        temp: a.f("temp", 0.8),
+        top_k: a.u("top-k", 40),
+        top_p: a.f("top-p", 0.95),
+        min_p: a.f("min-p", 0.0),
+        penalty: a.f("penalty", 1.15),
     }
+}
+
+/// Prefill `prefill` at cache.len, then decode up to `max_new` tokens with the KV cache.
+/// `history` holds all tokens seen so far (for the repetition penalty) and is extended in place.
+/// Generated visible text is streamed to stdout.
+fn generate_cached(
+    r: &mut Runner,
+    tok: &Tokenizer,
+    cache: &mut KvCache,
+    prefill: &[u32],
+    history: &mut Vec<u32>,
+    max_new: usize,
+    opts: &SampleOpts,
+    rng: &mut Rng,
+) -> Vec<u32> {
+    let v = r.model.cfg.vocab_size;
+    let ctx_len = r.model.cfg.ctx_len;
+    let pos0 = cache.len;
+    let out = r.model.forward_cached(&r.ctx, cache, prefill, pos0);
+    history.extend_from_slice(prefill);
+    let mut last: Vec<f32> = out.data[out.data.len() - v..].to_vec();
+    let mut generated = Vec::new();
+    let mut printed = 0usize;
+    let mut bytes: Vec<u8> = Vec::new();
+
+    for _ in 0..max_new {
+        let recent = &history[history.len().saturating_sub(64)..];
+        let next = sample(&last, opts, recent, rng);
+        if next == tok.eos || tok.is_special(next) {
+            break;
+        }
+        generated.push(next);
+        history.push(next);
+        if let Some(t) = tok.tokens.get(next as usize) {
+            bytes.extend_from_slice(t);
+        }
+        flush_utf8(&bytes, &mut printed);
+        if cache.len >= ctx_len {
+            break;
+        }
+        let pos = cache.len;
+        let out = r.model.forward_cached(&r.ctx, cache, &[next], pos);
+        last = out.data[out.data.len() - v..].to_vec();
+    }
+    generated
 }
 
 fn generate_cmd(argv: &[String]) {
@@ -390,35 +449,24 @@ fn generate_cmd(argv: &[String]) {
     let mut r = Runner::load(&a.req("model"));
     let prompt = a.req("prompt");
     let max_new = a.u("tokens", 120);
-    let temp = a.f("temp", 0.8);
-    let top_k = a.u("top-k", 40);
-    let penalty = a.f("penalty", 1.15);
+    let opts = sample_opts(&a);
 
-    let mut ids = if a.has("raw") { tok.encode(&prompt) } else { tok.chat_prompt(&prompt) };
+    let prompt_ids = if a.has("raw") { tok.encode(&prompt) } else { tok.chat_prompt(&prompt) };
+    let ctx_len = r.model.cfg.ctx_len;
+    let mut cache = KvCache::new(&r.model.cfg);
+    let mut history: Vec<u32> = Vec::new();
+    let prefill: &[u32] = if prompt_ids.len() > ctx_len {
+        &prompt_ids[prompt_ids.len() - ctx_len..]
+    } else {
+        &prompt_ids[..]
+    };
     print!("{}", prompt);
     io::stdout().flush().ok();
     let mut rng = Rng::new(a.u("seed", 42) as u64);
-    let mut printed = 0usize;
-    let mut bytes: Vec<u8> = Vec::new();
-    let ctx_len = r.model.cfg.ctx_len;
-
-    for _ in 0..max_new {
-        let window: &[u32] = if ids.len() > ctx_len { &ids[ids.len() - ctx_len..] } else { &ids[..] };
-        let logits = r.logits(window);
-        let recent = &ids[ids.len().saturating_sub(32)..];
-        let next = sample(&logits, temp, top_k, recent, penalty, &mut rng);
-        if next == tok.eos || tok.is_special(next) {
-            break;
-        }
-        ids.push(next);
-        if let Some(t) = tok.tokens.get(next as usize) {
-            bytes.extend_from_slice(t);
-        }
-        flush_utf8(&bytes, &mut printed);
-    }
+    generate_cached(&mut r, &tok, &mut cache, prefill, &mut history, max_new, &opts, &mut rng);
     println!();
     if a.has("ids") {
-        println!("ids: {}", ids.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","));
+        println!("ids: {}", history.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","));
     }
 }
 
@@ -449,12 +497,13 @@ fn chat_cmd(argv: &[String]) {
     let tok = load_tok(&a.req("tokenizer"));
     let mut r = Runner::load(&a.req("model"));
     let max_new = a.u("tokens", 120);
-    let temp = a.f("temp", 0.8);
-    let top_k = a.u("top-k", 40);
+    let opts = sample_opts(&a);
     let ctx_len = r.model.cfg.ctx_len;
     let mut rng = Rng::new(a.u("seed", 42) as u64);
+    let mut cache = KvCache::new(&r.model.cfg);
+    let mut history: Vec<u32> = Vec::new();
     let stdin = io::stdin();
-    println!("VULPES chat. Ctrl+C to exit.");
+    println!("VULPES chat (KV cache). Ctrl+C to exit.");
     loop {
         print!("you> ");
         io::stdout().flush().ok();
@@ -466,24 +515,26 @@ fn chat_cmd(argv: &[String]) {
         if line.is_empty() {
             continue;
         }
-        let mut ids = tok.chat_prompt(line);
+        let mut turn = vec![tok.user];
+        turn.extend(tok.encode(line));
+        turn.push(tok.assistant);
+        // Reset the dialogue when the next turn (plus one token of room) no longer fits.
+        if history.len() + turn.len() + 1 > ctx_len {
+            cache.reset();
+            history.clear();
+        }
+        if turn.len() >= ctx_len {
+            let keep = (ctx_len / 2).max(1);
+            turn = turn[turn.len() - keep..].to_vec();
+        }
         print!("bot> ");
         io::stdout().flush().ok();
-        let mut printed = 0usize;
-        let mut bytes: Vec<u8> = Vec::new();
-        for _ in 0..max_new {
-            let window: &[u32] = if ids.len() > ctx_len { &ids[ids.len() - ctx_len..] } else { &ids[..] };
-            let logits = r.logits(window);
-            let recent = &ids[ids.len().saturating_sub(32)..];
-            let next = sample(&logits, temp, top_k, recent, 1.15, &mut rng);
-            if next == tok.eos || tok.is_special(next) {
-                break;
-            }
-            ids.push(next);
-            if let Some(t) = tok.tokens.get(next as usize) {
-                bytes.extend_from_slice(t);
-            }
-            flush_utf8(&bytes, &mut printed);
+        generate_cached(&mut r, &tok, &mut cache, &turn, &mut history, max_new, &opts, &mut rng);
+        // Record the turn boundary in the cache so the next turn continues cleanly.
+        if cache.len < ctx_len {
+            let pos = cache.len;
+            r.model.forward_cached(&r.ctx, &mut cache, &[tok.eos], pos);
+            history.push(tok.eos);
         }
         println!();
     }
@@ -524,6 +575,32 @@ fn export_cmd(argv: &[String]) {
     );
 }
 
+fn dump_tensor_cmd(argv: &[String]) {
+    let a = Args::parse(argv);
+    let path = a.req("model");
+    let name = a.req("name");
+    let out = a.req("out");
+    let g = read_gguf(Path::new(&path)).unwrap_or_else(|e| die(format!("{}: {}", path, e)));
+    let t = g
+        .tensors
+        .iter()
+        .find(|t| t.name == name)
+        .unwrap_or_else(|| die(format!("tensor '{}' not found", name)));
+    let mut bytes = Vec::with_capacity(t.data.len() * 4);
+    for v in &t.data {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    std::fs::write(&out, &bytes).unwrap_or_else(|e| die(format!("write {}: {}", out, e)));
+    eprintln!(
+        "dumped {} ({:?}, {} values, {}) -> {}",
+        t.name,
+        t.dims,
+        t.data.len(),
+        ggml_type_name(t.ty),
+        out
+    );
+}
+
 fn inspect_cmd(argv: &[String]) {
     let a = Args::parse(argv);
     let path = a.req("model");
@@ -555,9 +632,15 @@ fn inspect_cmd(argv: &[String]) {
         };
         let total: usize = g.tensors.iter().map(|t| t.data.len()).sum();
         println!("  tensors = {}  params = {:.2}M  vocab = {}", g.tensors.len(), total as f64 / 1e6, n_tok);
-        for t in g.tensors.iter().take(6) {
-            println!("    {:<28} {:?}", t.name, t.dims);
+        for t in g.tensors.iter().take(8) {
+            println!("    {:<28} {:?}  {}", t.name, t.dims, ggml_type_name(t.ty));
         }
+        let mut by_type: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+        for t in &g.tensors {
+            *by_type.entry(ggml_type_name(t.ty)).or_insert(0) += 1;
+        }
+        let summary: Vec<String> = by_type.iter().map(|(k, v)| format!("{} x{}", k, v)).collect();
+        println!("  types = {}", summary.join(", "));
     } else {
         let mut c = Ctx::new();
         let m = Llama::load(&mut c, &p).unwrap_or_else(|e| die(format!("{}: {}", path, e)));

@@ -47,7 +47,7 @@ fn close(a: &[f32], b: &[f32]) -> bool {
 #[test]
 fn gemm_paths_match_naive() {
     let mut rng = Rng::new(99);
-    let shapes = [(1usize, 1usize, 1usize), (7, 9, 5), (16, 24, 13), (33, 17, 40), (64, 128, 32)];
+    let shapes = [(1usize, 1usize, 1usize), (7, 9, 5), (16, 24, 13), (33, 17, 40), (64, 128, 32), (128, 96, 160)];
     for &(m, n, k) in &shapes {
         let a: Vec<f32> = (0..m * k).map(|_| rng.normal()).collect();
         let b_nn: Vec<f32> = (0..k * n).map(|_| rng.normal()).collect();

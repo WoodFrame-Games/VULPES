@@ -1,0 +1,78 @@
+//! KV-cache incremental decoding must reproduce the full (uncached) forward pass.
+
+use vulpes_core::{Ctx, Rng};
+use vulpes_nn::{KvCache, Llama, LlamaConfig};
+
+fn max_diff(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+}
+
+#[test]
+fn cached_matches_full_forward() {
+    let cfg = LlamaConfig {
+        vocab_size: 64,
+        dim: 32,
+        n_layers: 2,
+        n_heads: 4,
+        n_kv_heads: 2,
+        ffn_dim: 64,
+        ctx_len: 32,
+        rope_base: 10_000.0,
+        rms_eps: 1e-5,
+        tie_embeddings: false,
+    };
+    let mut ctx = Ctx::new();
+    let mut rng = Rng::new(21);
+    let model = Llama::init(&mut ctx, cfg.clone(), &mut rng);
+
+    let t = 12usize;
+    let tokens: Vec<u32> = (0..t).map(|_| rng.usize_below(cfg.vocab_size) as u32).collect();
+    let v = cfg.vocab_size;
+
+    // Reference: full forward through the autograd path (positions 0..t).
+    let logits = model.forward(&mut ctx, &tokens);
+    let full = ctx.data(logits).data.clone();
+
+    // 1) One-shot prefill must match everywhere.
+    let mut cache = KvCache::new(&cfg);
+    let one = model.forward_cached(&ctx, &mut cache, &tokens, 0);
+    assert_eq!(cache.len, t);
+    let d = max_diff(&one.data, &full);
+    assert!(d < 2e-4, "prefill mismatch {}", d);
+
+    // 2) Prefill 5 tokens, then decode one token at a time.
+    let mut cache = KvCache::new(&cfg);
+    let mut cat: Vec<f32> = Vec::new();
+    let out = model.forward_cached(&ctx, &mut cache, &tokens[..5], 0);
+    cat.extend_from_slice(&out.data);
+    for i in 5..t {
+        let out = model.forward_cached(&ctx, &mut cache, &tokens[i..i + 1], i);
+        assert_eq!(out.shape, vec![1, v]);
+        cat.extend_from_slice(&out.data);
+        // Last-row logits after step i must equal the full forward at position i.
+        let row_full = &full[i * v..(i + 1) * v];
+        let d = max_diff(&out.data, row_full);
+        assert!(d < 2e-4, "step {} mismatch {}", i, d);
+    }
+    let d = max_diff(&cat, &full);
+    assert!(d < 2e-4, "chunked prefill mismatch {}", d);
+
+    // 3) Uneven chunks: 5 + 4 + 3.
+    let mut cache = KvCache::new(&cfg);
+    let mut cat: Vec<f32> = Vec::new();
+    let mut pos = 0usize;
+    for len in [5usize, 4, 3] {
+        let out = model.forward_cached(&ctx, &mut cache, &tokens[pos..pos + len], pos);
+        assert_eq!(out.shape, vec![len, v]);
+        cat.extend_from_slice(&out.data);
+        pos += len;
+    }
+    let d = max_diff(&cat, &full);
+    assert!(d < 2e-4, "uneven chunk mismatch {}", d);
+
+    // 4) Reset must make the cache reusable from position 0.
+    cache.reset();
+    let again = model.forward_cached(&ctx, &mut cache, &tokens, 0);
+    let d = max_diff(&again.data, &full);
+    assert!(d < 2e-4, "reset mismatch {}", d);
+}

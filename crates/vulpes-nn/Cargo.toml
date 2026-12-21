@@ -6,3 +6,5 @@ license.workspace = true
 
 [dependencies]
 vulpes-core = { path = "../vulpes-core" }
+
+[dev-dependencies]

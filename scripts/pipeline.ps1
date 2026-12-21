@@ -37,5 +37,7 @@ if ($F32) { $expArgs += "--f32" }
 
 if (-not $SkipLlamaCheck -and (Test-Path "C:\Work\llama.cpp\build\bin\llama-cli.exe")) {
     Write-Host "`n--- llama.cpp loads the exported GGUF ---"
-    & "C:\Work\llama.cpp\build\bin\llama-cli.exe" -m models\tiny-ru.gguf -p "Привет! Кто ты?" -n 40 --temp 0.2 -no-cnv 2>&1 | Select-Object -Last 25
+    cmd /c "chcp 65001 >nul && C:\Work\llama.cpp\build\bin\llama-cli.exe -m models\tiny-ru.gguf -p Привет! -n 40 --temp 0.2 --top-k 20 -st --no-warmup > models\llama_check.txt 2>&1"
+    Get-Content models\llama_check.txt -Encoding UTF8 | Select-Object -Last 12
+    Remove-Item models\llama_check.txt -ErrorAction SilentlyContinue
 }

@@ -147,29 +147,36 @@ pub fn softmax(x: &Tensor) -> Tensor {
     y
 }
 
-/// Softmax over last dim with a causal mask: scores [H, T, T], position i sees j <= i.
-pub fn causal_softmax(x: &Tensor) -> Tensor {
+/// Softmax over last dim with a causal mask: scores [H, Tq, Tk], query i sees keys j <= i + offset.
+/// offset = Tk - Tq during prefill with a KV cache.
+pub fn causal_softmax_offset(x: &Tensor, offset: usize) -> Tensor {
     assert_eq!(x.ndim(), 3);
-    let (h, t, _) = (x.shape[0], x.shape[1], x.shape[2]);
+    let (h, tq, tk) = (x.shape[0], x.shape[1], x.shape[2]);
     let mut y = Tensor::zeros(&x.shape);
     for hi in 0..h {
-        for i in 0..t {
-            let base = (hi * t + i) * t;
-            let row = &x.data[base..base + t];
-            let mx = row[..=i].iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        for i in 0..tq {
+            let base = (hi * tq + i) * tk;
+            let last = (i + offset).min(tk - 1);
+            let row = &x.data[base..base + tk];
+            let mx = row[..=last].iter().cloned().fold(f32::NEG_INFINITY, f32::max);
             let mut sum = 0.0f32;
-            for j in 0..=i {
+            for j in 0..=last {
                 let e = (row[j] - mx).exp();
                 y.data[base + j] = e;
                 sum += e;
             }
             let inv = 1.0 / sum;
-            for j in 0..=i {
+            for j in 0..=last {
                 y.data[base + j] *= inv;
             }
         }
     }
     y
+}
+
+/// Softmax over last dim with a causal mask: scores [H, T, T], position i sees j <= i.
+pub fn causal_softmax(x: &Tensor) -> Tensor {
+    causal_softmax_offset(x, 0)
 }
 
 /// w [V, D] gather rows by ids -> [T, D].
@@ -185,8 +192,8 @@ pub fn embedding(w: &Tensor, ids: &[u32]) -> Tensor {
     out
 }
 
-/// RoPE over x [H, T, D] with positions 0..T. Half-split rotation (llama layout).
-pub fn rope(x: &Tensor, base: f32) -> Tensor {
+/// RoPE over x [H, T, D] with positions pos0..pos0+T. Half-split rotation (llama layout).
+pub fn rope(x: &Tensor, base: f32, pos0: usize) -> Tensor {
     assert_eq!(x.ndim(), 3);
     let (h, t, d) = (x.shape[0], x.shape[1], x.shape[2]);
     assert!(d % 2 == 0, "rope: head dim must be even");
@@ -195,8 +202,9 @@ pub fn rope(x: &Tensor, base: f32) -> Tensor {
     for hi in 0..h {
         for ti in 0..t {
             let base_off = (hi * t + ti) * d;
+            let pos = (pos0 + ti) as f32;
             for i in 0..half {
-                let theta = base.powf(-2.0 * i as f32 / d as f32) * ti as f32;
+                let theta = base.powf(-2.0 * i as f32 / d as f32) * pos;
                 let (s, c) = theta.sin_cos();
                 let x0 = x.data[base_off + i];
                 let x1 = x.data[base_off + i + half];

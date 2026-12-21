@@ -12,7 +12,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
-use vulpes_core::{Ctx, Rng, Tensor};
+use vulpes_core::{ops, Ctx, Rng, Tensor};
 
 #[derive(Clone, Debug)]
 pub struct LlamaConfig {
@@ -188,8 +188,8 @@ impl Llama {
             let q = ctx.view_heads(q, h);
             let k = ctx.view_heads(k, kvh);
             let v = ctx.view_heads(v, kvh);
-            let q = ctx.rope(q, cfg.rope_base);
-            let k = ctx.rope(k, cfg.rope_base);
+            let q = ctx.rope(q, cfg.rope_base, 0);
+            let k = ctx.rope(k, cfg.rope_base, 0);
             let k = ctx.repeat_kv(k, rep);
             let v = ctx.repeat_kv(v, rep);
             let kt = ctx.transpose_hd(k);
@@ -351,22 +351,38 @@ impl Llama {
     }
 }
 
-/// Top-k / temperature sampling with repetition penalty.
-pub fn sample(logits: &[f32], temp: f32, top_k: usize, recent: &[u32], penalty: f32, rng: &mut Rng) -> u32 {
+/// Sampling options: temperature, top-k, nucleus (top-p), min-p, repetition penalty.
+#[derive(Clone, Copy, Debug)]
+pub struct SampleOpts {
+    pub temp: f32,
+    pub top_k: usize,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub penalty: f32,
+}
+
+impl Default for SampleOpts {
+    fn default() -> Self {
+        Self { temp: 0.8, top_k: 40, top_p: 0.95, min_p: 0.0, penalty: 1.1 }
+    }
+}
+
+/// Top-k / top-p / min-p / temperature sampling with repetition penalty.
+pub fn sample(logits: &[f32], o: &SampleOpts, recent: &[u32], rng: &mut Rng) -> u32 {
     let mut l = logits.to_vec();
-    if penalty > 1.0 {
+    if o.penalty > 1.0 {
         for &id in recent {
             let i = id as usize;
             if i < l.len() {
                 if l[i] > 0.0 {
-                    l[i] /= penalty;
+                    l[i] /= o.penalty;
                 } else {
-                    l[i] *= penalty;
+                    l[i] *= o.penalty;
                 }
             }
         }
     }
-    if temp <= 0.0 {
+    if o.temp <= 0.0 {
         let mut best = 0usize;
         for i in 1..l.len() {
             if l[i] > l[best] {
@@ -375,26 +391,164 @@ pub fn sample(logits: &[f32], temp: f32, top_k: usize, recent: &[u32], penalty: 
         }
         return best as u32;
     }
-    let inv = 1.0 / temp;
+    let inv = 1.0 / o.temp;
     let mx = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
     let mut idx: Vec<usize> = (0..l.len()).collect();
     idx.sort_by(|&a, &b| l[b].partial_cmp(&l[a]).unwrap_or(std::cmp::Ordering::Equal));
-    let keep = top_k.max(1).min(idx.len());
-    idx.truncate(keep);
     let mut probs: Vec<f32> = idx.iter().map(|&i| ((l[i] - mx) * inv).exp()).collect();
     let sum: f32 = probs.iter().sum();
     for p in probs.iter_mut() {
         *p /= sum;
     }
-    let r = rng.next_f32();
+
+    // min-p: drop tokens below min_p * max_prob
+    let mut keep = probs.len();
+    if o.min_p > 0.0 {
+        let max_p = probs[0];
+        let thresh = max_p * o.min_p;
+        keep = probs.iter().take_while(|p| **p >= thresh).count().max(1);
+    }
+    // top-k
+    if o.top_k > 0 {
+        keep = keep.min(o.top_k);
+    }
+    // top-p nucleus: smallest prefix with cumulative probability >= top_p
+    if o.top_p > 0.0 && o.top_p < 1.0 {
+        let mut acc = 0.0f32;
+        let mut nucleus = keep;
+        for (k, p) in probs.iter().take(keep).enumerate() {
+            acc += *p;
+            if acc >= o.top_p {
+                nucleus = k + 1;
+                break;
+            }
+        }
+        keep = nucleus.max(1);
+    }
+
+    let renorm: f32 = probs[..keep].iter().sum();
+    let r = rng.next_f32() * renorm;
     let mut acc = 0.0f32;
-    for (k, &i) in idx.iter().enumerate() {
+    for k in 0..keep {
         acc += probs[k];
         if r <= acc {
-            return i as u32;
+            return idx[k] as u32;
         }
     }
     idx[keep - 1] as u32
+}
+
+/// Per-layer KV cache for incremental decoding. Layout per layer: [kv_heads, max_len, head_dim].
+pub struct KvCache {
+    pub n_layers: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    pub max_len: usize,
+    pub len: usize,
+    k: Vec<Vec<f32>>,
+    v: Vec<Vec<f32>>,
+}
+
+impl KvCache {
+    pub fn new(cfg: &LlamaConfig) -> Self {
+        let d = cfg.head_dim();
+        let per_layer = cfg.n_kv_heads * cfg.ctx_len * d;
+        Self {
+            n_layers: cfg.n_layers,
+            n_kv_heads: cfg.n_kv_heads,
+            head_dim: d,
+            max_len: cfg.ctx_len,
+            len: 0,
+            k: vec![vec![0.0; per_layer]; cfg.n_layers],
+            v: vec![vec![0.0; per_layer]; cfg.n_layers],
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.len = 0;
+    }
+
+    /// Initialize cache geometry from a loaded model's config (used after load).
+    pub fn matches(&self, cfg: &LlamaConfig) -> bool {
+        self.n_layers == cfg.n_layers
+            && self.n_kv_heads == cfg.n_kv_heads
+            && self.head_dim == cfg.head_dim()
+            && self.max_len == cfg.ctx_len
+    }
+}
+
+impl Llama {
+    /// Inference forward with KV cache. Processes `tokens` at absolute positions
+    /// pos0..pos0+T (pos0 must equal cache.len), appends K/V, returns logits [T, V].
+    /// No tape is built: use only with parameter data in `params`.
+    pub fn forward_cached(&self, params: &Ctx, cache: &mut KvCache, tokens: &[u32], pos0: usize) -> Tensor {
+        let cfg = &self.cfg;
+        let t = tokens.len();
+        assert!(t > 0, "forward_cached: empty input");
+        assert_eq!(cache.len, pos0, "forward_cached: pos0 {} != cache.len {}", pos0, cache.len);
+        assert!(pos0 + t <= cache.max_len, "forward_cached: context overflow {} > {}", pos0 + t, cache.max_len);
+        let hd = cfg.head_dim();
+        let h = cfg.n_heads;
+        let kvh = cfg.n_kv_heads;
+        let rep = h / kvh;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let total = pos0 + t;
+        let max_len = cache.max_len;
+
+        let mut x = ops::embedding(params.data(self.w.tok_emb), tokens);
+        for (li, l) in self.w.layers.iter().enumerate() {
+            let xn = ops::rmsnorm(&x, params.data(l.attn_norm), cfg.rms_eps);
+            let q = ops::linear(&xn, params.data(l.wq));
+            let k_new = ops::linear(&xn, params.data(l.wk));
+            let v_new = ops::linear(&xn, params.data(l.wv));
+            let q = ops::rope(&ops::view_heads(&q, h), cfg.rope_base, pos0);
+            let k_new = ops::rope(&ops::view_heads(&k_new, kvh), cfg.rope_base, pos0);
+            let v_new = ops::view_heads(&v_new, kvh);
+
+            // append K/V for this layer
+            let plane = kvh * max_len * hd;
+            let cache_k = &mut cache.k[li];
+            let cache_v = &mut cache.v[li];
+            debug_assert_eq!(cache_k.len(), plane);
+            for hi in 0..kvh {
+                let dst = (hi * max_len + pos0) * hd;
+                let src = hi * t * hd;
+                cache_k[dst..dst + t * hd].copy_from_slice(&k_new.data[src..src + t * hd]);
+                cache_v[dst..dst + t * hd].copy_from_slice(&v_new.data[src..src + t * hd]);
+            }
+
+            // materialize [kvh, total, hd] views for the attention math
+            let mut kf = Tensor::zeros(&[kvh, total, hd]);
+            let mut vf = Tensor::zeros(&[kvh, total, hd]);
+            for hi in 0..kvh {
+                let src = hi * max_len * hd;
+                let dst = hi * total * hd;
+                kf.data[dst..dst + total * hd].copy_from_slice(&cache_k[src..src + total * hd]);
+                vf.data[dst..dst + total * hd].copy_from_slice(&cache_v[src..src + total * hd]);
+            }
+
+            let k = ops::repeat_kv(&kf, rep);
+            let v = ops::repeat_kv(&vf, rep);
+            let kt = ops::transpose_hd(&k);
+            let scores = ops::matmul(&q, &kt);
+            let scores = ops::mul_scalar(&scores, scale);
+            let p = ops::causal_softmax_offset(&scores, total - t);
+            let o = ops::matmul(&p, &v);
+            let o = ops::merge_heads(&o, h);
+            let o = ops::linear(&o, params.data(l.wo));
+            x = ops::add(&x, &o);
+
+            let xn = ops::rmsnorm(&x, params.data(l.ffn_norm), cfg.rms_eps);
+            let g = ops::silu(&ops::linear(&xn, params.data(l.wg)));
+            let u = ops::linear(&xn, params.data(l.wu));
+            let m = ops::mul(&g, &u);
+            let d = ops::linear(&m, params.data(l.wd));
+            x = ops::add(&x, &d);
+        }
+        cache.len = total;
+        let xn = ops::rmsnorm(&x, params.data(self.w.norm), cfg.rms_eps);
+        ops::linear(&xn, params.data(self.w.out))
+    }
 }
 
 // ---- binary helpers -------------------------------------------------------

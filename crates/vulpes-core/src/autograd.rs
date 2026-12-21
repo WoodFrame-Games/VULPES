@@ -23,7 +23,7 @@ pub enum Op {
     Softmax { x: usize },
     CausalSoftmax { x: usize },
     Embedding { w: usize, ids: Vec<u32> },
-    Rope { x: usize, base: f32 },
+    Rope { x: usize, base: f32, pos0: usize },
     ViewHeads { x: usize, h: usize },
     MergeHeads { x: usize, h: usize },
     RepeatKv { x: usize, rep: usize },
@@ -321,7 +321,7 @@ impl Ctx {
                 }
                 vec![(*w, dw)]
             }
-            Op::Rope { x, base } => {
+            Op::Rope { x, base, pos0 } => {
                 let xd = &self.nodes[*x].data;
                 let (h, t, d) = (xd.shape[0], xd.shape[1], xd.shape[2]);
                 let half = d / 2;
@@ -329,8 +329,9 @@ impl Ctx {
                 for hi in 0..h {
                     for ti in 0..t {
                         let off = (hi * t + ti) * d;
+                        let pos = (*pos0 + ti) as f32;
                         for i in 0..half {
-                            let theta = base.powf(-2.0 * i as f32 / d as f32) * ti as f32;
+                            let theta = base.powf(-2.0 * i as f32 / d as f32) * pos;
                             let (s, c) = theta.sin_cos();
                             let g0 = g.data[off + i];
                             let g1 = g.data[off + i + half];
@@ -478,9 +479,9 @@ impl Ctx {
         self.push(out, Op::Embedding { w, ids: ids.to_vec() }, &[w])
     }
 
-    pub fn rope(&mut self, x: usize, base: f32) -> usize {
-        let out = ops::rope(&self.nodes[x].data, base);
-        self.push(out, Op::Rope { x, base }, &[x])
+    pub fn rope(&mut self, x: usize, base: f32, pos0: usize) -> usize {
+        let out = ops::rope(&self.nodes[x].data, base, pos0);
+        self.push(out, Op::Rope { x, base, pos0 }, &[x])
     }
 
     pub fn view_heads(&mut self, x: usize, h: usize) -> usize {

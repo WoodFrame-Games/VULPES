@@ -38,7 +38,28 @@ pub struct GgufTensor {
     pub name: String,
     /// ggml dims: ne[0] first.
     pub dims: Vec<usize>,
+    /// ggml type id (0 F32, 1 F16, 2 Q4_0, 12 Q4_K, ...).
+    pub ty: u32,
     pub data: Vec<f32>,
+}
+
+pub fn ggml_type_name(ty: u32) -> &'static str {
+    match ty {
+        0 => "F32",
+        1 => "F16",
+        2 => "Q4_0",
+        3 => "Q4_1",
+        6 => "Q5_0",
+        7 => "Q5_1",
+        8 => "Q8_0",
+        10 => "Q2_K",
+        11 => "Q3_K",
+        12 => "Q4_K",
+        13 => "Q5_K",
+        14 => "Q6_K",
+        30 => "BF16",
+        _ => "?",
+    }
 }
 
 pub struct Gguf {
@@ -285,7 +306,7 @@ pub fn read_gguf(path: &Path) -> io::Result<Gguf> {
         let numel: usize = info.dims.iter().product();
         let base = data_start + info.offset as usize;
         let data = dequant(&buf, base, numel, info.ty)?;
-        tensors.push(GgufTensor { name: info.name, dims: info.dims, data });
+        tensors.push(GgufTensor { name: info.name, dims: info.dims, ty: info.ty, data });
     }
     Ok(Gguf { meta, tensors })
 }
@@ -298,7 +319,8 @@ fn f16_to_f32(h: u16) -> f32 {
         if mant == 0 {
             sign
         } else {
-            let mut e = 127i32 - 15;
+            // Subnormal f16: mant * 2^-24. Normalize into an f32 exponent.
+            let mut e = 127i32 - 15 + 1;
             let mut m = mant;
             while m & 0x400 == 0 {
                 m <<= 1;
@@ -415,11 +437,13 @@ fn dequant(b: &[u8], base: usize, numel: usize, ty: u32) -> io::Result<Vec<f32>>
                         let qs = &b[qh_off + 4..qh_off + 20];
                         for j in 0..16 {
                             let h = ((qh >> j) & 1) << 4;
-                            out.push(d * (((qs[j] & 0xf) as u32 | h) as f32) + m);
+                            let q = ((qs[j] & 0xf) as u32 | h) as f32;
+                            out.push(d * (q - if has_m { 0.0 } else { 16.0 }) + m);
                         }
                         for j in 0..16 {
                             let h = ((qh >> (j + 16)) & 1) << 4;
-                            out.push(d * (((qs[j] >> 4) as u32 | h) as f32) + m);
+                            let q = ((qs[j] >> 4) as u32 | h) as f32;
+                            out.push(d * (q - if has_m { 0.0 } else { 16.0 }) + m);
                         }
                     }
                     _ => {
@@ -432,10 +456,210 @@ fn dequant(b: &[u8], base: usize, numel: usize, ty: u32) -> io::Result<Vec<f32>>
             }
             Ok(out)
         }
+        10 | 11 | 12 | 13 | 14 => {
+            if numel % 256 != 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "gguf: K-quant numel not multiple of 256"));
+            }
+            let block_bytes = match ty {
+                10 => 84,
+                11 => 110,
+                12 => 144,
+                13 => 176,
+                _ => 210,
+            };
+            let nblocks = numel / 256;
+            need(nblocks * block_bytes)?;
+            let mut out = Vec::with_capacity(numel);
+            for bi in 0..nblocks {
+                let p = base + bi * block_bytes;
+                match ty {
+                    10 => dequant_q2_k(b, p, &mut out),
+                    11 => dequant_q3_k(b, p, &mut out),
+                    12 => dequant_q4_k(b, p, &mut out),
+                    13 => dequant_q5_k(b, p, &mut out),
+                    _ => dequant_q6_k(b, p, &mut out),
+                }
+            }
+            Ok(out)
+        }
         other => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("gguf: tensor type {} not supported (use F16/F32/BF16/Q8_0/Q4_0)", other),
+            format!("gguf: tensor type {} not supported (F32/F16/BF16/Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q2_K..Q6_K)", other),
         )),
+    }
+}
+
+// ---- K-quants (QK_K = 256), ported from ggml-quants.c ----------------------
+
+fn dequant_q2_k(b: &[u8], p: usize, out: &mut Vec<f32>) {
+    let d = f16_to_f32(rd_u16(b, p + 80));
+    let dmin = f16_to_f32(rd_u16(b, p + 82));
+    let scales = &b[p..p + 16];
+    let qs = &b[p + 16..p + 80];
+    let mut is = 0usize;
+    for n in (0..256).step_by(128) {
+        let q = &qs[(n / 128) * 32..(n / 128) * 32 + 32];
+        let mut shift = 0u32;
+        for _ in 0..4 {
+            let sc = scales[is];
+            is += 1;
+            let dl = d * (sc & 0xf) as f32;
+            let ml = dmin * (sc >> 4) as f32;
+            for l in 0..16 {
+                out.push(dl * ((q[l] >> shift) & 3) as f32 - ml);
+            }
+            let sc = scales[is];
+            is += 1;
+            let dl = d * (sc & 0xf) as f32;
+            let ml = dmin * (sc >> 4) as f32;
+            for l in 0..16 {
+                out.push(dl * ((q[l + 16] >> shift) & 3) as f32 - ml);
+            }
+            shift += 2;
+        }
+    }
+}
+
+fn dequant_q3_k(b: &[u8], p: usize, out: &mut Vec<f32>) {
+    let d_all = f16_to_f32(rd_u16(b, p + 108));
+    // block_q3_K layout: hmask[32], qs[64], scales[12], d (f16)
+    let hm = &b[p..p + 32];
+    let qs = &b[p + 32..p + 96];
+    let sraw = &b[p + 96..p + 108];
+    let mut aux = [0u32; 4];
+    for k in 0..3 {
+        aux[k] = u32::from_le_bytes([sraw[k * 4], sraw[k * 4 + 1], sraw[k * 4 + 2], sraw[k * 4 + 3]]);
+    }
+    let kmask1 = 0x0303_0303u32;
+    let kmask2 = 0x0f0f_0f0fu32;
+    let tmp = aux[2];
+    aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+    aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+    aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+    aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+    let mut scales = [0i8; 16];
+    for k in 0..4 {
+        let bytes = aux[k].to_le_bytes();
+        for j in 0..4 {
+            scales[k * 4 + j] = bytes[j] as i8;
+        }
+    }
+    let mut is = 0usize;
+    let mut m: u8 = 1;
+    for n in (0..256).step_by(128) {
+        let q = &qs[(n / 128) * 32..(n / 128) * 32 + 32];
+        let mut shift = 0u32;
+        for _ in 0..4 {
+            let dl = d_all * (scales[is] as i32 - 32) as f32;
+            is += 1;
+            for l in 0..16 {
+                let v = ((q[l] >> shift) & 3) as i32 - if hm[l] & m != 0 { 0 } else { 4 };
+                out.push(dl * v as f32);
+            }
+            let dl = d_all * (scales[is] as i32 - 32) as f32;
+            is += 1;
+            for l in 0..16 {
+                let v = ((q[l + 16] >> shift) & 3) as i32 - if hm[l + 16] & m != 0 { 0 } else { 4 };
+                out.push(dl * v as f32);
+            }
+            shift += 2;
+            m <<= 1;
+        }
+    }
+}
+
+fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        (
+            (q[j + 4] & 0xf) | ((q[j - 4] >> 6) << 4),
+            (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
+        )
+    }
+}
+
+fn dequant_q4_k(b: &[u8], p: usize, out: &mut Vec<f32>) {
+    let d = f16_to_f32(rd_u16(b, p));
+    let dmin = f16_to_f32(rd_u16(b, p + 2));
+    let scales = &b[p + 4..p + 16];
+    let qs = &b[p + 16..p + 144];
+    let mut is = 0usize;
+    for j in (0..256).step_by(64) {
+        let q = &qs[(j / 64) * 32..(j / 64) * 32 + 32];
+        let (sc, m) = get_scale_min_k4(is, scales);
+        let d1 = d * sc as f32;
+        let m1 = dmin * m as f32;
+        let (sc, m) = get_scale_min_k4(is + 1, scales);
+        let d2 = d * sc as f32;
+        let m2 = dmin * m as f32;
+        for l in 0..32 {
+            out.push(d1 * (q[l] & 0xf) as f32 - m1);
+        }
+        for l in 0..32 {
+            out.push(d2 * (q[l] >> 4) as f32 - m2);
+        }
+        is += 2;
+    }
+}
+
+fn dequant_q5_k(b: &[u8], p: usize, out: &mut Vec<f32>) {
+    let d = f16_to_f32(rd_u16(b, p));
+    let dmin = f16_to_f32(rd_u16(b, p + 2));
+    let scales = &b[p + 4..p + 16];
+    let qh = &b[p + 16..p + 48];
+    let ql = &b[p + 48..p + 176];
+    let mut is = 0usize;
+    let mut u1: u8 = 1;
+    let mut u2: u8 = 2;
+    for j in (0..256).step_by(64) {
+        let q = &ql[(j / 64) * 32..(j / 64) * 32 + 32];
+        let (sc, m) = get_scale_min_k4(is, scales);
+        let d1 = d * sc as f32;
+        let m1 = dmin * m as f32;
+        let (sc, m) = get_scale_min_k4(is + 1, scales);
+        let d2 = d * sc as f32;
+        let m2 = dmin * m as f32;
+        for l in 0..32 {
+            let hi = if qh[l] & u1 != 0 { 16 } else { 0 };
+            out.push(d1 * ((q[l] & 0xf) + hi) as f32 - m1);
+        }
+        for l in 0..32 {
+            let hi = if qh[l] & u2 != 0 { 16 } else { 0 };
+            out.push(d2 * ((q[l] >> 4) + hi) as f32 - m2);
+        }
+        is += 2;
+        u1 <<= 2;
+        u2 <<= 2;
+    }
+}
+
+fn dequant_q6_k(b: &[u8], p: usize, out: &mut Vec<f32>) {
+    let ql = &b[p..p + 128];
+    let qh = &b[p + 128..p + 192];
+    let scales = &b[p + 192..p + 208];
+    let d = f16_to_f32(rd_u16(b, p + 208));
+    for n in (0..256).step_by(128) {
+        let g = n / 128;
+        let ql = &ql[g * 64..g * 64 + 64];
+        let qh = &qh[g * 32..g * 32 + 32];
+        let sc = &scales[g * 8..g * 8 + 8];
+        for l in 0..32 {
+            let v = ((ql[l] & 0xf) | (((qh[l] >> 0) & 3) << 4)) as i32 - 32;
+            out.push(d * sc[l / 16] as i8 as f32 * v as f32);
+        }
+        for l in 0..32 {
+            let v = ((ql[l + 32] & 0xf) | (((qh[l] >> 2) & 3) << 4)) as i32 - 32;
+            out.push(d * sc[2 + l / 16] as i8 as f32 * v as f32);
+        }
+        for l in 0..32 {
+            let v = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i32 - 32;
+            out.push(d * sc[4 + l / 16] as i8 as f32 * v as f32);
+        }
+        for l in 0..32 {
+            let v = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i32 - 32;
+            out.push(d * sc[6 + l / 16] as i8 as f32 * v as f32);
+        }
     }
 }
 
@@ -689,4 +913,31 @@ pub fn model_tensors(ctx: &vulpes_core::Ctx, model: &vulpes_nn::Llama) -> Vec<Ou
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len() / 2)
+            .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// One real Q5_K block produced by llama-quantize (gguf Python package reference).
+    #[test]
+    fn q5k_block_matches_ggml() {
+        let hex = "fd022512b8fff6feb668f1f4bbf24efac4e597554a03f6a9bf60588b998d89ac04e05cb2fc95d5e55819380cacb1ee96a6c312b358500fe6f30ef52e75aae3bc3cf90905a6b6e0d46e28a39f9956377039c9d7591fe6710f07aff21b382ca02ab3057aa247d348d1268d75af2c6791f58f2806ab7c8a6006300d738fd0c4501a5e8c78f35a5fa383a19286cf1311ab7321d616c081a33f0dcc6381405abd152eda3e7ef847193038f9ffcc0da32d111f";
+        let b = unhex(hex);
+        assert_eq!(b.len(), 176);
+        let mut out = Vec::new();
+        dequant_q5_k(&b, 0, &mut out);
+        assert_eq!(out.len(), 256);
+        let want = [-0.0251827f32, 0.0080123, 0.0054588, 0.0080123, -0.0200758, 0.0003519, -0.0022016, 0.0156727];
+        eprintln!("got {:?}", &out[..8]);
+        for (i, w) in want.iter().enumerate() {
+            assert!((out[i] - w).abs() < 5e-4, "i={} got {} want {}", i, out[i], w);
+        }
+    }
 }
