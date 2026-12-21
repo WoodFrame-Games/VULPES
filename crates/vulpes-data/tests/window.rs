@@ -9,7 +9,7 @@ fn flat_windows_and_masks() {
     let ds = Dataset::from_tokens(&tokens, 4);
     // starts 0, 4, 8, 12 -> 4 windows of 5 tokens
     assert_eq!(ds.len(), 4);
-    assert_eq!(ds.tokens.len(), 20, "no per-window copies");
+    assert_eq!(ds.tokens_len(), 20, "no per-window copies");
     let (inp, tgt, mask) = ds.window(2);
     assert_eq!(inp, &[8, 9, 10, 11]);
     assert_eq!(tgt, &[9, 10, 11, 12]);
@@ -36,4 +36,33 @@ fn flat_windows_and_masks() {
 
     // Corpus shorter than ctx+1 produces no windows.
     assert_eq!(Dataset::from_tokens(&tokens[..4], 4).len(), 0);
+}
+
+#[test]
+fn load_ids_maps_file() {
+    let dir = std::env::temp_dir().join("vulpes_test_ids");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("t.ids");
+    let tokens: Vec<u32> = (0..1000u32).map(|i| (i * 7) % 500).collect();
+    let mut bytes = Vec::new();
+    for t in &tokens {
+        bytes.extend_from_slice(&t.to_le_bytes());
+    }
+    std::fs::write(&path, &bytes).unwrap();
+    let ds = Dataset::load_ids(&path, 16).unwrap();
+    assert_eq!(ds.tokens_len(), 1000);
+    assert_eq!(ds.len(), (1000 - 1 - 16) / 16 + 1);
+    let (inp, tgt, m) = ds.window(3);
+    assert_eq!(inp.len(), 16);
+    assert_eq!(inp[0], tokens[3 * 16]);
+    assert_eq!(tgt[15], tokens[3 * 16 + 16]);
+    assert!(m.is_none());
+    let mut rng = Rng::new(1);
+    assert_eq!(ds.sample(&mut rng, 2).len(), 2);
+    drop(ds);
+    let _ = std::fs::remove_file(&path);
+    let bad = dir.join("bad.ids");
+    std::fs::write(&bad, [1u8, 2, 3]).unwrap();
+    assert!(Dataset::load_ids(&bad, 16).is_err());
+    let _ = std::fs::remove_file(&bad);
 }

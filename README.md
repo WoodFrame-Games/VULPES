@@ -14,7 +14,7 @@
 | Byte-level BPE: инкрементальный тренер (куча + пары→слова), энкодер с кэшем слов, `encode-file`; байт-в-байт как наивный | `vulpes-tokenizer` | готово |
 | LLAMA-модель, KV-кэш со скользящим окном, flash-attention в обучении (chunk 64) и chunked prefill (chunk 256), чекпоинты `.vpm`, сэмплирование (top-k/top-p/min-p/penalty/mirostat v2) | `vulpes-nn` | готово |
 | GGUF v3 reader/writer: F32, F16, BF16, Q4_0/Q4_1/Q5_0/Q5_1/Q8_0, Q2_K..Q6_K; экспорт F32/F16/Q8_0/Q4_0/Q4_K/Q6_K; чтение потоково с диска | `vulpes-gguf` | готово, де-квант бит-в-бит с эталоном `gguf` |
-| Датасеты диалогов `U:/A:`, текста, `--tokens` id-файла; плоское хранение (окна — срезы без копий), SFT-маска промпта | `vulpes-data` | готово |
+| Датасеты диалогов `U:/A:`, текста, `--tokens` id-файла; плоское хранение (окна — срезы), mmap id-файла (Windows), SFT-маска промпта | `vulpes-data` | готово |
 | AdamW (с сохранением состояния), warmup+cosine, CE / masked CE / KL, валидация, CSV-лог, resume | `vulpes-train` | готово |
 | CLI: tokenizer/train/distill/generate/chat/serve/export-gguf/inspect/eval/dump-tensor; JSON-грамматика (`--grammar json|json-object`) | `vulpes-cli` | готово |
 | HTTP-сервер OpenAI API: `/v1/chat/completions`, `/v1/completions` (+SSE `stream: true`), `/v1/models`, `/health`; поток на соединение | `vulpes-cli` | готово |
@@ -86,7 +86,7 @@ $body = @{ model = "vulpes"; messages = @(@{ role = "user"; content = "Прив�
 Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8080/v1/chat/completions -ContentType "application/json; charset=utf-8" -Body ([Text.Encoding]::UTF8.GetBytes($body))
 ```
 
-Поддержаны `temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `seed`, `max_tokens`, многоходовые `messages` и `stream: true` (SSE: чанки `chat.completion.chunk` / `text_completion`, финальный `finish_reason` и `data: [DONE]`). Соединения обслуживаются параллельно, по потоку на запрос; генерация читает модель без блокировок (KV-кэш и RNG — локальные).
+Поддержаны `temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `seed`, `max_tokens`, `mirostat` (2 = v2, плюс `tau`, `eta`), `grammar` (`"json"` / `"json-object"`), многоходовые `messages` и `stream: true` (SSE: чанки `chat.completion.chunk` / `text_completion`, финальный `finish_reason` и `data: [DONE]`). Соединения обслуживаются параллельно, по потоку на запрос; генерация читает модель без блокировок (KV-кэш и RNG — локальные).
 
 Всё сразу: `scripts\pipeline.ps1`.
 
@@ -161,7 +161,7 @@ cargo test -p vulpes-core --release --features native-kernels
 - `vulpes-core/tests/flash.rs` — flash-attention forward против эталонных ops, backward численно, независимость от размера блока (5 против 64)
 - `vulpes-core/tests/rope.rs` — кэш RoPE-таблиц против прямой формулы sin/cos, рост таблицы, поворот на −drop == RoPE на `p−drop`
 - `vulpes-nn/tests/sampler.rs` — mirostat v2: доминирующий токен побеждает, mu конечна; temp 0 — жадный
-- `vulpes-data/tests/window.rs` — плоские окна-срезы, маска выровнена по target, disable_mask, короткий корпус
+- `vulpes-data/tests/window.rs` — плоские окна-срезы, маска выровнена по target, disable_mask, короткий корпус, `load_ids` через mmap (чтение окна, битый размер файла)
 - `vulpes-train/tests/parallel_batch.rs` — обучение с 3 воркерами совпадает с последовательным (loss и веса)
 - `vulpes-tokenizer/tests/bpe_equiv.rs` — инкрементальный BPE-тренер даёт байт-в-байт тот же словарь и список merge, что наивный (на `data/ru_chat.txt` и синтетике)
 - `vulpes-nn/tests/kv_cache.rs` — префилл длиннее `ATTN_CHUNK` (300 токенов) и хвост после него совпадают с полным forward; `shift` окна
@@ -187,8 +187,8 @@ cargo test -p vulpes-core --release --features native-kernels
 - Внимание нигде не материализует `[H, T, T]`: обучение — flash-attention (forward сохраняет `o` и `lse`, backward пересчитывает вероятности блоками по 64), инференс/префилл — chunked attention блоками по 256; `lse` хранится в варианте `Op`, поэтому `Op` клонируется на шаг
 - Batch workers держат копию параметров на воркер (память: `workers × params × 4 байта`); для 10M модели и 4 воркеров это ~160 МБ, для 1B — уже неприемлемо без ZeRO-подобного шаринга
 - Токенизатор: тренер инкрементальный (5 МБ / 40K уникальных слов / 4096 vocab: 7.6 с → 3.5 с, результат идентичен); энкодер 0.8–1.0 с → 0.28 с на 5 МБ (18 МБ/с), вывод бит-в-бит; `--tokens` грузит готовые id, но без SFT-маски и специальных токенов
-- Датасет хранит плоский поток токенов в RAM (4 байта/токен; 100M токенов ≈ 400 МБ), окна — срезы без копий; mmap/стриминг с диска для корпусов больше RAM не сделан
-- Mirostat v2 и JSON-грамматика доступны в CLI-генерации и чате (`--mirostat 2`, `--grammar json|json-object`); в HTTP-сервере только top-k/top-p/min-p, грамматик нет; грамматика только JSON, без произвольных CFG
+- Датасет хранит плоский поток токенов (100M токенов ≈ 400 МБ); на Windows `--tokens` маппится read-only через `CreateFileMappingW`/`MapViewOfFile` (страницы подгружаются по мере обращения, без копии в RAM), на других ОС файл читается в `Vec<u32>`; маски/SFT для `--tokens` по-прежнему нет
+- Mirostat v2 и JSON-грамматика доступны в CLI (`--mirostat 2`, `--grammar json|json-object`) и в HTTP-сервере (`"mirostat": 2, "tau", "eta"`, `"grammar"`); грамматика только JSON, без произвольных CFG
 - Кэш RoPE-таблиц растёт геометрически до максимально использованной позиции; для очень длинных контекстов (32K+) таблица занимает ~16 МБ на `(base, head_dim)`
 - Экспорт: F32/F16/Q8_0/Q4_0/Q4_K/Q6_K; K-кванты пишутся для тензоров с длиной строки, кратной 256 (иначе F16), нормы всегда F32; квантователи Q4_K/Q6_K — собственная реализация (не побитово как в llama-quantize), де-квант совпадает с эталоном бит-в-бит; `gemm_tn` в native-режиме однопоточный
 - Resume в `train` продолжает LR-расписание с нуля (warmup и steps — параметры нового запуска), состояние AdamW (m, v, шаг) сохраняется в `<out>.opt` и подхватывается автоматически

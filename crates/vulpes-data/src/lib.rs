@@ -18,8 +18,44 @@ use std::path::Path;
 use vulpes_core::Rng;
 use vulpes_tokenizer::Tokenizer;
 
+pub mod mmap;
+
+/// Token storage: owned `Vec<u32>` or a read-only memory-mapped id file.
+pub enum TokenStore {
+    Owned(Vec<u32>),
+    #[cfg(windows)]
+    Mapped(mmap::Mapping),
+}
+
+impl TokenStore {
+    pub fn as_slice(&self) -> &[u32] {
+        match self {
+            TokenStore::Owned(v) => v.as_slice(),
+            // Windows targets are little-endian; the file stores u32 LE.
+            #[cfg(windows)]
+            TokenStore::Mapped(m) => {
+                let b = m.bytes();
+                debug_assert_eq!(b.len() % 4, 0, "mapped token file must be a multiple of 4 bytes");
+                unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u32, b.len() / 4) }
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            TokenStore::Owned(v) => v.len(),
+            #[cfg(windows)]
+            TokenStore::Mapped(m) => m.len() / 4,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 pub struct Dataset {
-    pub tokens: Vec<u32>,
+    tokens: TokenStore,
     /// Empty means every position is trained (plain LM loss).
     pub masks: Vec<u8>,
     pub ctx: usize,
@@ -28,17 +64,27 @@ pub struct Dataset {
 }
 
 impl Dataset {
-    pub fn from_owned(tokens: Vec<u32>, masks: Vec<u8>, ctx: usize) -> Self {
+    fn from_store(tokens: TokenStore, masks: Vec<u8>, ctx: usize) -> Self {
         if !masks.is_empty() {
             assert_eq!(tokens.len(), masks.len(), "tokens/masks length mismatch");
         }
         let stride = ctx.max(1);
-        let n_windows = if tokens.len() > ctx {
-            (tokens.len() - 1 - ctx) / stride + 1
+        let n_tokens = tokens.len();
+        let n_windows = if n_tokens > ctx {
+            (n_tokens - 1 - ctx) / stride + 1
         } else {
             0
         };
         Self { tokens, masks, ctx, stride, n_windows }
+    }
+
+    pub fn from_owned(tokens: Vec<u32>, masks: Vec<u8>, ctx: usize) -> Self {
+        Self::from_store(TokenStore::Owned(tokens), masks, ctx)
+    }
+
+    /// Number of tokens in the underlying stream.
+    pub fn tokens_len(&self) -> usize {
+        self.tokens.len()
     }
 
     pub fn from_tokens(tokens: &[u32], ctx: usize) -> Self {
@@ -88,16 +134,28 @@ impl Dataset {
     }
 
     /// Load pre-tokenized ids (u32 LE) produced by `vulpes tokenizer encode-file` (plain LM loss).
+    /// On Windows the file is memory-mapped read-only: no copy into RAM, pages load on demand.
     pub fn load_ids(path: &Path, ctx: usize) -> io::Result<Self> {
-        let bytes = fs::read(path)?;
-        if bytes.len() % 4 != 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "token file size is not a multiple of 4"));
+        #[cfg(windows)]
+        {
+            let m = mmap::Mapping::open(path)?;
+            if m.len() % 4 != 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "token file size is not a multiple of 4"));
+            }
+            return Ok(Self::from_store(TokenStore::Mapped(m), Vec::new(), ctx));
         }
-        let mut tokens = Vec::with_capacity(bytes.len() / 4);
-        for c in bytes.chunks_exact(4) {
-            tokens.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+        #[cfg(not(windows))]
+        {
+            let bytes = fs::read(path)?;
+            if bytes.len() % 4 != 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "token file size is not a multiple of 4"));
+            }
+            let mut tokens = Vec::with_capacity(bytes.len() / 4);
+            for c in bytes.chunks_exact(4) {
+                tokens.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            }
+            Ok(Self::from_owned(tokens, Vec::new(), ctx))
         }
-        Ok(Self::from_owned(tokens, Vec::new(), ctx))
     }
 
     pub fn load_text(path: &Path, tok: &Tokenizer, ctx: usize) -> io::Result<Self> {
@@ -122,9 +180,10 @@ impl Dataset {
 
     /// Window `i` as slices: (input [ctx], target [ctx], optional target mask [ctx]).
     pub fn window(&self, i: usize) -> (&[u32], &[u32], Option<&[u8]>) {
+        let toks = self.tokens.as_slice();
         let s = i * self.stride;
-        let input = &self.tokens[s..s + self.ctx];
-        let target = &self.tokens[s + 1..s + self.ctx + 1];
+        let input = &toks[s..s + self.ctx];
+        let target = &toks[s + 1..s + self.ctx + 1];
         let mask = if self.masks.is_empty() {
             None
         } else {

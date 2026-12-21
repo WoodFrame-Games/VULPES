@@ -145,6 +145,10 @@ KL-дистилляция по-прежнему считается по всем
   потоком, вызывающий выполняет все чанки сам (корректно, без внутреннего параллелизма).
 - `complete()` принимает колбэк `on_token`, общий для non-stream и SSE путей; при одинаковом seed
   текст стрима совпадает с обычным ответом (проверяет `scripts/test_server.py`).
+- Параметры запроса: `temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `seed`, `max_tokens`,
+  `mirostat` (2 — v2), `tau`, `eta`, `grammar` (`"json"` / `"json-object"`; неизвестная — 400).
+  Сэмплер и грамматика создаются на запрос; маскирование логits и остановка на `accepting()` — те же,
+  что в CLI (`crate::mask_for_grammar`).
 
 ## Грамматика JSON (constrained decoding)
 
@@ -174,9 +178,12 @@ top-k/top-p/min-p. Тесты `tests/sampler.rs`.
 
 ## Плоский датасет и `vulpes eval`
 
-`Dataset { tokens: Vec<u32>, masks: Vec<u8>, ctx, stride, n_windows }`: поток токенов хранится один раз,
-`window(i)` возвращает срезы `вход/цель/маска` без копий (`masks` пуст → все позиции обучаются).
-`load_ids` читает u32 LE файл сразу в плоский вектор (4 байта/токен). `vulpes eval` считает `eval_loss`
+`Dataset` хранит поток токенов один раз (`TokenStore::Owned(Vec<u32>)` или на Windows
+`TokenStore::Mapped(Mapping)`): `window(i)` возвращает срезы `вход/цель/маска` без копий
+(`masks` пуст → все позиции обучаются). `load_ids` на Windows открывает файл через
+`CreateFileMappingW(PAGE_READONLY)` + `MapViewOfFile(FILE_MAP_READ)` и трактует байты как `u32 LE`
+(платформа little-endian), на других ОС читает в `Vec<u32>`; файл должен быть кратен 4 байтам.
+`vulpes eval` считает `eval_loss`
 (средний CE/masked CE по окнам, без градиентов) и печатает loss, ppl, sequences, tok/s для `.vpm` и `.gguf`.
 
 ## Экспорт K-квантов (Q4_K, Q6_K)

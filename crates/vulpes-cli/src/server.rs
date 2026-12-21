@@ -9,10 +9,11 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use vulpes_core::Rng;
-use vulpes_nn::{sample, KvCache, SampleOpts};
+use vulpes_nn::{KvCache, SampleOpts, Sampler};
 use vulpes_tokenizer::Tokenizer;
 
-use crate::Runner;
+use crate::grammar::JsonGrammar;
+use crate::{mask_for_grammar, Runner};
 
 // ---------------------------------------------------------------------------
 // minimal JSON
@@ -346,7 +347,8 @@ fn complete(
     tok: &Tokenizer,
     prompt_ids: &[u32],
     max_new: usize,
-    opts: &SampleOpts,
+    sampler: &mut Sampler,
+    grammar: &mut Option<JsonGrammar>,
     rng: &mut Rng,
     on_token: &mut dyn FnMut(u32),
 ) -> (Vec<u32>, &'static str) {
@@ -368,11 +370,31 @@ fn complete(
     let mut generated = Vec::new();
     let mut finish = "length";
     for _ in 0..max_new {
+        if let Some(g) = grammar.as_ref() {
+            if g.accepting() {
+                finish = "stop";
+                break;
+            }
+        }
         let recent = &history[history.len().saturating_sub(64)..];
-        let next = sample(&last, opts, recent, rng);
+        let next = if let Some(g) = grammar.as_mut() {
+            let mut masked = last.clone();
+            mask_for_grammar(g, tok, &mut masked);
+            sampler.next(&masked, recent, rng)
+        } else {
+            sampler.next(&last, recent, rng)
+        };
         if next == tok.eos || tok.is_special(next) {
             finish = "stop";
             break;
+        }
+        if let Some(g) = grammar.as_mut() {
+            if let Some(t) = tok.tokens.get(next as usize) {
+                for &b in t {
+                    let ok = g.feed(b);
+                    debug_assert!(ok, "grammar accepted a masked token");
+                }
+            }
         }
         generated.push(next);
         on_token(next);
@@ -428,9 +450,13 @@ struct Params {
     seed: u64,
     model: String,
     stream: bool,
+    mirostat: bool,
+    tau: f32,
+    eta: f32,
+    grammar: Option<JsonGrammar>,
 }
 
-fn parse_params(body: &Json) -> Params {
+fn parse_params(body: &Json) -> Result<Params, String> {
     let num = |k: &str| body.get(k).and_then(|x| x.as_f64());
     let mut opts = SampleOpts::default();
     if let Some(v) = num("temperature") {
@@ -455,7 +481,16 @@ fn parse_params(body: &Json) -> Params {
     let seed = num("seed").map(|v| v as u64).unwrap_or_else(now_nanos);
     let model = body.get("model").and_then(|x| x.as_str()).unwrap_or("vulpes").to_string();
     let stream = body.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
-    Params { max_tokens, opts, seed, model, stream }
+    let mirostat = num("mirostat").unwrap_or(0.0) as i32 == 2;
+    let tau = num("tau").unwrap_or(5.0) as f32;
+    let eta = num("eta").unwrap_or(0.1) as f32;
+    let grammar = match body.get("grammar").and_then(|x| x.as_str()) {
+        None => None,
+        Some("json") => Some(JsonGrammar::new()),
+        Some("json-object") => Some(JsonGrammar::object()),
+        Some(other) => return Err(format!("unknown grammar '{}' (supported: json, json-object)", other)),
+    };
+    Ok(Params { max_tokens, opts, seed, model, stream, mirostat, tau, eta, grammar })
 }
 
 fn handle(mut stream: TcpStream, r: &Runner, tok: &Tokenizer) {
@@ -527,7 +562,13 @@ fn handle(mut stream: TcpStream, r: &Runner, tok: &Tokenizer) {
                 }
             };
             let is_chat = path == "/v1/chat/completions";
-            let p = parse_params(&json);
+            let p = match parse_params(&json) {
+                Ok(p) => p,
+                Err(e) => {
+                    respond(&mut stream, "400 Bad Request", &error_json(&e));
+                    return;
+                }
+            };
             let prompt_ids = if is_chat {
                 let msgs = match json.get("messages").and_then(|m| m.as_arr()) {
                     Some(m) => m,
@@ -542,6 +583,12 @@ fn handle(mut stream: TcpStream, r: &Runner, tok: &Tokenizer) {
                 tok.encode(prompt)
             };
             let mut rng = Rng::new(p.seed);
+            let mut sampler = if p.mirostat {
+                Sampler::new(p.opts).with_mirostat(p.tau, p.eta)
+            } else {
+                Sampler::new(p.opts)
+            };
+            let mut grammar = p.grammar;
             let created = now_nanos() / 1_000_000_000;
             let id = now_nanos() & 0xffff_ffff_ffff;
             let pt = prompt_ids.len().min(r.model.cfg.ctx_len);
@@ -583,7 +630,7 @@ fn handle(mut stream: TcpStream, r: &Runner, tok: &Tokenizer) {
                         );
                     }
                 };
-                let (_gen, finish) = complete(r, tok, &prompt_ids, p.max_tokens, &p.opts, &mut rng, &mut on_token);
+                let (_gen, finish) = complete(r, tok, &prompt_ids, p.max_tokens, &mut sampler, &mut grammar, &mut rng, &mut on_token);
                 if is_chat {
                     sse_data(
                         &mut stream,
@@ -610,7 +657,7 @@ fn handle(mut stream: TcpStream, r: &Runner, tok: &Tokenizer) {
             let mut on_token = |next: u32| {
                 text.push_str(&pieces.push(next));
             };
-            let (gen, finish) = complete(r, tok, &prompt_ids, p.max_tokens, &p.opts, &mut rng, &mut on_token);
+            let (gen, finish) = complete(r, tok, &prompt_ids, p.max_tokens, &mut sampler, &mut grammar, &mut rng, &mut on_token);
             let ct = gen.len();
             let resp = if is_chat {
                 format!(

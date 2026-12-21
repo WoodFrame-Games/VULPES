@@ -49,9 +49,10 @@
 - [x] Mirostat v2 (`--mirostat 2 --tau --eta`), отдельный `Mirostat`/`Sampler` в `vulpes-nn`, тесты
 - [x] `vulpes eval` (val loss / ppl для `.vpm` и `.gguf`, свой `--ctx`); плоский датасет: окна — срезы без копий
 - [x] Грамматика JSON для constrained decoding (`--grammar json|json-object`): инкрементальный валидатор RFC 8259, маскирование логитов по байтам токенов, остановка на достроенном значении; юнит-тесты
-- [ ] Произвольные грамматики (GBNF/CFG) и грамматика в HTTP-сервере
+- [ ] Произвольные грамматики (GBNF/CFG)
 - [ ] Метрики качества шире val loss (бенчмарки, проверочные генерации)
-- [ ] mmap/стриминг корпусов больше RAM
+- [x] mmap id-файла корпуса на Windows (`Dataset::load_ids` через `MapViewOfFile`); на других ОС — чтение в `Vec<u32>`
+- [x] Mirostat v2 и JSON-грамматика в HTTP-сервере (`mirostat`, `tau`, `eta`, `grammar`), smoke-тесты
 
 ## v1.0 — Minerva
 - [x] Проверка экспортированных GGUF через `minerva analyze` / `minerva plan`

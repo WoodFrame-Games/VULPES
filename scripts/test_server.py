@@ -119,6 +119,56 @@ def main() -> int:
     assert all(r == results[0] for r in results), results
     print("concurrent requests: 8/8 OK")
 
+    # Grammar-constrained JSON object over HTTP.
+    jg = post(
+        "/v1/chat/completions",
+        {
+            "model": "vulpes",
+            "messages": [{"role": "user", "content": "Привет!"}],
+            "max_tokens": 80,
+            "temperature": 0.8,
+            "top_k": 40,
+            "seed": 3,
+            "grammar": "json-object",
+        },
+    )
+    cg = jg["choices"][0]["message"]["content"]
+    fr = jg["choices"][0]["finish_reason"]
+    if fr == "stop":
+        # Grammar finished the root value: the text must be a complete JSON object.
+        assert isinstance(json.loads(cg), dict), cg
+        print("grammar json-object: valid object,", json.dumps(cg, ensure_ascii=True)[:48])
+    else:
+        # Cut by max_tokens: must still be a valid JSON-object prefix.
+        assert cg.lstrip().startswith("{"), cg
+        print("grammar json-object: valid prefix (length limit),", json.dumps(cg[:24], ensure_ascii=True))
+
+    # Mirostat v2 over HTTP.
+    jm = post(
+        "/v1/chat/completions",
+        {
+            "model": "vulpes",
+            "messages": [{"role": "user", "content": "Привет!"}],
+            "max_tokens": 24,
+            "temperature": 0.8,
+            "mirostat": 2,
+            "tau": 3.0,
+            "eta": 0.1,
+            "seed": 1,
+        },
+    )
+    assert len(jm["choices"][0]["message"]["content"]) > 0
+    print("mirostat: OK")
+
+    # Unknown grammar must produce 400.
+    try:
+        post("/v1/chat/completions", {"model": "vulpes", "messages": [{"role": "user", "content": "x"}], "grammar": "yaml"})
+        print("FAIL: unknown grammar accepted")
+        return 1
+    except urllib.error.HTTPError as e:
+        assert e.code == 400
+        print("unknown grammar -> 400 OK")
+
     # Invalid JSON must produce a 400 with an error object.
     try:
         req = urllib.request.Request(
