@@ -4,8 +4,23 @@
 //! Jobs are fire-and-wait: `run` returns only after every participating worker
 //! has finished, so borrowed closures never outlive the call.
 
+use std::cell::Cell;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
+
+thread_local! {
+    /// Set inside batch workers so inner GEMMs stay single-threaded (the pool is
+    /// not reentrant and the outer batch parallelism already uses the cores).
+    static NESTED_DISABLED: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn disable_nested(v: bool) {
+    NESTED_DISABLED.with(|c| c.set(v));
+}
+
+pub fn nested_disabled() -> bool {
+    NESTED_DISABLED.with(|c| c.get())
+}
 
 type TaskFn = dyn Fn(usize) + Sync;
 

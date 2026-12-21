@@ -3,9 +3,11 @@
 //! With the `native-kernels` feature, C (csrc/) and x86-64 asm (asm/) kernels
 //! are used instead of the Rust intrinsics; both paths are covered by tests.
 
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
 use std::sync::OnceLock;
+
+#[cfg(target_arch = "x86_64")]
+#[path = "simd_avx2.rs"]
+mod avx2;
 
 #[cfg(all(target_arch = "x86_64", feature = "native-kernels"))]
 extern "C" {
@@ -38,6 +40,9 @@ fn num_threads() -> usize {
 }
 
 fn threads_for(m: usize, n: usize, k: usize) -> usize {
+    if crate::pool::nested_disabled() {
+        return 1;
+    }
     let nt = num_threads();
     if nt <= 1 || m < 2 {
         return 1;
@@ -85,7 +90,7 @@ fn gemm_nn_block(m: usize, n: usize, k: usize, a: &[f32], b: &[f32], c: &mut [f3
     #[cfg(target_arch = "x86_64")]
     {
         if avx2() {
-            unsafe { gemm_nn_avx2(m, n, k, a, b, c) };
+            unsafe { avx2::gemm_nn_avx2(m, n, k, a, b, c) };
             return;
         }
     }
@@ -144,7 +149,7 @@ fn gemm_nt_block(m: usize, n: usize, k: usize, a: &[f32], b: &[f32], c: &mut [f3
     #[cfg(target_arch = "x86_64")]
     {
         if avx2() {
-            unsafe { gemm_nt_avx2(m, n, k, a, b, c) };
+            unsafe { avx2::gemm_nt_avx2(m, n, k, a, b, c) };
             return;
         }
     }
@@ -195,7 +200,7 @@ fn gemm_tn_rows_block(i0: usize, rows: usize, m_full: usize, n: usize, k: usize,
     #[cfg(target_arch = "x86_64")]
     {
         if avx2() {
-            unsafe { gemm_tn_rows_avx2(i0, rows, m_full, n, k, a, b, c_chunk) };
+            unsafe { avx2::gemm_tn_rows_avx2(i0, rows, m_full, n, k, a, b, c_chunk) };
             return;
         }
     }
@@ -211,111 +216,6 @@ fn gemm_tn_rows_block(i0: usize, rows: usize, m_full: usize, n: usize, k: usize,
             let crow = &mut c_chunk[i * n..(i + 1) * n];
             for j in 0..n {
                 crow[j] += av * brow[j];
-            }
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn gemm_nn_avx2(m: usize, n: usize, k: usize, a: &[f32], b: &[f32], c: &mut [f32]) {
-    let cp = c.as_mut_ptr();
-    let ap = a.as_ptr();
-    let bp = b.as_ptr();
-    for i in 0..m {
-        let crow = cp.add(i * n);
-        let mut j = 0;
-        while j + 8 <= n {
-            _mm256_storeu_ps(crow.add(j), _mm256_setzero_ps());
-            j += 8;
-        }
-        while j < n {
-            *crow.add(j) = 0.0;
-            j += 1;
-        }
-        for p in 0..k {
-            let av = _mm256_set1_ps(*ap.add(i * k + p));
-            let brow = bp.add(p * n);
-            let mut j = 0;
-            while j + 8 <= n {
-                let cv = _mm256_loadu_ps(crow.add(j));
-                let bv = _mm256_loadu_ps(brow.add(j));
-                _mm256_storeu_ps(crow.add(j), _mm256_fmadd_ps(av, bv, cv));
-                j += 8;
-            }
-            let scalar = *ap.add(i * k + p);
-            while j < n {
-                *crow.add(j) += scalar * *brow.add(j);
-                j += 1;
-            }
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn gemm_nt_avx2(m: usize, n: usize, k: usize, a: &[f32], b: &[f32], c: &mut [f32]) {
-    let ap = a.as_ptr();
-    let bp = b.as_ptr();
-    for i in 0..m {
-        let arow = ap.add(i * k);
-        for j in 0..n {
-            let brow = bp.add(j * k);
-            let mut acc = _mm256_setzero_ps();
-            let mut p = 0;
-            while p + 8 <= k {
-                let av = _mm256_loadu_ps(arow.add(p));
-                let bv = _mm256_loadu_ps(brow.add(p));
-                acc = _mm256_fmadd_ps(av, bv, acc);
-                p += 8;
-            }
-            let mut tmp = [0.0f32; 8];
-            _mm256_storeu_ps(tmp.as_mut_ptr(), acc);
-            let mut s: f32 = tmp.iter().sum();
-            while p < k {
-                s += *arow.add(p) * *brow.add(p);
-                p += 1;
-            }
-            *c.get_unchecked_mut(i * n + j) = s;
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn gemm_tn_rows_avx2(
-    i0: usize,
-    rows: usize,
-    m_full: usize,
-    n: usize,
-    k: usize,
-    a: &[f32],
-    b: &[f32],
-    c_chunk: &mut [f32],
-) {
-    let cp = c_chunk.as_mut_ptr();
-    let ap = a.as_ptr();
-    let bp = b.as_ptr();
-    for i in 0..rows * n {
-        *cp.add(i) = 0.0;
-    }
-    for p in 0..k {
-        let arow = ap.add(p * m_full + i0);
-        let brow = bp.add(p * n);
-        for i in 0..rows {
-            let av = _mm256_set1_ps(*arow.add(i));
-            let crow = cp.add(i * n);
-            let mut j = 0;
-            while j + 8 <= n {
-                let cv = _mm256_loadu_ps(crow.add(j));
-                let bv = _mm256_loadu_ps(brow.add(j));
-                _mm256_storeu_ps(crow.add(j), _mm256_fmadd_ps(av, bv, cv));
-                j += 8;
-            }
-            let scalar = *arow.add(i);
-            while j < n {
-                *crow.add(j) += scalar * *brow.add(j);
-                j += 1;
             }
         }
     }

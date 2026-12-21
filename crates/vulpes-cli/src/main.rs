@@ -114,6 +114,7 @@ fn help() {
 Model shape comes from flags or --config <k=v file>:
   --dim 256 --layers 4 --heads 8 --kv-heads 4 --ffn 704 --ctx 256
 Training: --steps 600 --batch 8 --lr 3e-3 --warmup 50 --seed 1337 --alpha 0 --temp 2
+          --workers N (0 = auto: batch workers, each single-threaded; 1 = one batch, threaded GEMMs)
           --resume model.vpm (weights + model.vpm.opt optimizer state if present)
           --val-data val.txt --eval-every 50 --log train.csv
           --mask-prompt 0|1 (SFT loss only on answers, default 1 for chat data)
@@ -259,6 +260,7 @@ impl<'a> CfgSrc<'a> {
             grad_clip: self.f("clip", 1.0),
             log_every: self.u("log-every", 20),
             eval_every: self.u("eval-every", 50),
+            workers: self.u("workers", 0),
             seed: self.u("seed", 1337) as u64,
             distill_alpha: self.f("alpha", 0.0),
             distill_temp: self.f("temp-distill", self.f("temp", 2.0)),

@@ -21,6 +21,8 @@ pub struct TrainConfig {
     pub grad_clip: f32,
     pub log_every: usize,
     pub eval_every: usize,
+    /// Batch worker threads: 0 = auto (available pool threads, capped by batch), 1 = sequential.
+    pub workers: usize,
     pub seed: u64,
     pub distill_alpha: f32,
     pub distill_temp: f32,
@@ -39,6 +41,7 @@ impl Default for TrainConfig {
             grad_clip: 1.0,
             log_every: 20,
             eval_every: 50,
+            workers: 0,
             seed: 1337,
             distill_alpha: 0.0,
             distill_temp: 2.0,
@@ -240,6 +243,8 @@ pub fn train(
     let mut val_losses: Vec<(usize, f32)> = Vec::new();
     let start = Instant::now();
     let v = model.cfg.vocab_size;
+    let auto_workers = vulpes_core::pool::pool().size().min(cfg.batch.max(1));
+    let workers = if cfg.workers == 0 { auto_workers } else { cfg.workers }.clamp(1, cfg.batch.max(1));
 
     for step in 0..cfg.steps {
         let lr = lr_at(step, cfg);
@@ -250,6 +255,57 @@ pub fn train(
         // Gradients are accumulated over the samples of this step only.
         ctx.zero_grads();
 
+        if workers > 1 && teacher.is_none() {
+            // Data-parallel batch: every worker owns a copy of the parameters, runs
+            // forward+backward on its samples with single-threaded GEMMs, and returns
+            // the summed gradients; the main context gathers them and does the step.
+            ctx.truncate(n_params);
+            let batch_ref = &batch;
+            let results = std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                for w in 0..workers {
+                    let samples: Vec<&(Vec<u32>, Vec<u32>, Vec<u8>)> =
+                        batch_ref.iter().skip(w).step_by(workers).collect();
+                    let master: &Ctx = ctx;
+                    handles.push(s.spawn(move || -> (f32, usize, Vec<Vec<f32>>) {
+                        vulpes_core::pool::disable_nested(true);
+                        let mut wctx = Ctx::new();
+                        for id in 0..n_params {
+                            wctx.param(master.nodes[id].data.clone());
+                        }
+                        let mut lsum = 0.0f32;
+                        let mut toks = 0usize;
+                        for (input, target, mask) in samples {
+                            let logits = model.forward(&mut wctx, input);
+                            let ce = if mask.iter().any(|&m| m == 0) {
+                                wctx.cross_entropy_masked(logits, target, mask)
+                            } else {
+                                wctx.cross_entropy(logits, target)
+                            };
+                            let scaled = wctx.mul_scalar(ce, 1.0 / cfg.batch as f32);
+                            wctx.backward(scaled);
+                            lsum += wctx.data(ce).data[0];
+                            toks += target.len();
+                            wctx.truncate(n_params);
+                        }
+                        let grads: Vec<Vec<f32>> = (0..n_params)
+                            .map(|id| wctx.grad(id).map(|g| g.data.clone()).unwrap_or_default())
+                            .collect();
+                        (lsum, toks, grads)
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().expect("batch worker panicked")).collect::<Vec<_>>()
+            });
+            for (lsum, toks, grads) in results {
+                step_loss += lsum;
+                tok_count += toks;
+                for (id, g) in grads.into_iter().enumerate() {
+                    if !g.is_empty() {
+                        ctx.add_grad_data(id, &g);
+                    }
+                }
+            }
+        } else {
         for (input, target, mask) in &batch {
             ctx.truncate(n_params);
             let logits = model.forward(ctx, input);
@@ -277,6 +333,7 @@ pub fn train(
             ctx.backward(scaled);
             step_loss += ctx.data(loss).data[0];
             tok_count += target.len();
+        }
         }
 
         if cfg.grad_clip > 0.0 {

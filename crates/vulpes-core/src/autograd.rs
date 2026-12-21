@@ -107,6 +107,24 @@ impl Ctx {
         }
     }
 
+    /// Accumulate raw gradient data into a parameter node (used to gather worker grads).
+    pub fn add_grad_data(&mut self, id: usize, data: &[f32]) {
+        let n = &mut self.nodes[id];
+        debug_assert_eq!(n.data.numel(), data.len());
+        match n.grad.as_mut() {
+            Some(g) => {
+                for (a, b) in g.data.iter_mut().zip(data.iter()) {
+                    *a += *b;
+                }
+            }
+            None => {
+                let mut g = Tensor::zeros(&n.data.shape);
+                g.data.copy_from_slice(data);
+                n.grad = Some(g);
+            }
+        }
+    }
+
     pub fn grad_norm(&self, params: &[usize]) -> f32 {
         let mut sum = 0.0f64;
         for &p in params {
