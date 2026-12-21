@@ -322,6 +322,18 @@ causal_softmax → matmul` в `Llama::forward`:
 `Gguf::into_tensor_map` перемещает тензоры вместо клонирования: при загрузке учителя или GGUF-модели
 для инференса пик RAM уменьшается почти вдвое (раньше `tensor_map()` копировал все f32-данные).
 
+## Чекпоинт v2 и `vulpes bench`
+
+`.vpm` v2: `VULPESM1`, версия 2, конфиг, `n_meta`, пары строк `key/value`, затем тензоры как в v1.
+`Llama::save_with_meta` / `load_with_meta`; `load` читает обе версии и возвращает только модель.
+CLI пишет: mode, steps, final_loss, seconds, seed, lr, batch, ctx, workers, tokenizer, vocab, data,
+mask_prompt, val_loss/val_step, resumed_from (и teacher/alpha/temp_distill для дистилляции).
+`vulpes inspect` печатает этот блок.
+
+`vulpes bench --model ... --tokenizer ... [--tokens N]`: префилл фиксированных длин 16..1024
+(минимум из 3–5 прогонов, `KvCache::new` + `forward_cached`) и декод N жадных шагов с KV-кэшем
+(без ранней остановки по EOS) — числа tok/s для префилла и по-токенного декода.
+
 ## Ограничения
 
 - Скользящее окно приближённо на слоях > 0 (см. выше).

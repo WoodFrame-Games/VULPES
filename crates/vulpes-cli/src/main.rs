@@ -34,6 +34,7 @@ fn main() {
         "export-gguf" => export_cmd(&argv[1..]),
         "inspect" => inspect_cmd(&argv[1..]),
         "eval" => eval_cmd(&argv[1..]),
+        "bench" => bench_cmd(&argv[1..]),
         "dump-tensor" => dump_tensor_cmd(&argv[1..]),
         "help" | "--help" | "-h" => help(),
         other => die(format!("unknown command '{}' (try: vulpes help)", other)),
@@ -117,6 +118,7 @@ fn help() {
   vulpes export-gguf --model models/tiny-ru.vpm --tokenizer models/ru.vbt --out models/tiny-ru.gguf
   vulpes inspect --model models/tiny-ru.gguf
   vulpes eval    --model models/tiny-ru.vpm --tokenizer models/ru.vbt --val-data data/ru_val.txt
+  vulpes bench   --model models/tiny-ru.vpm --tokenizer models/ru.vbt [--tokens 64]   (prefill/decode tok/s)
 
 Model shape comes from flags or --config <k=v file>:
   --dim 256 --layers 4 --heads 8 --kv-heads 4 --ffn 704 --ctx 256
@@ -419,7 +421,31 @@ fn train_cmd(argv: &[String]) {
     let opt_out_s = format!("{}.opt", out);
     let opt_out = if a.has("no-opt-state") { None } else { Some(Path::new(opt_out_s.as_str())) };
     let report = train(&model, &mut c, &ds, &tcfg, None, val.as_ref(), opt_in, opt_out);
-    model.save(&c, Path::new(&out)).unwrap_or_else(|e| die(format!("save {}: {}", out, e)));
+    let mut meta: Vec<(String, String)> = vec![
+        ("mode".into(), "train".into()),
+        ("steps".into(), tcfg.steps.to_string()),
+        ("final_loss".into(), format!("{:.6}", report.losses.last().copied().unwrap_or(f32::NAN))),
+        ("seconds".into(), format!("{:.2}", report.seconds)),
+        ("seed".into(), tcfg.seed.to_string()),
+        ("lr".into(), format!("{:e}", tcfg.lr)),
+        ("batch".into(), tcfg.batch.to_string()),
+        ("ctx".into(), ctx_len.to_string()),
+        ("workers".into(), tcfg.workers.to_string()),
+        ("tokenizer".into(), a.req("tokenizer")),
+        ("vocab".into(), tok.vocab_size().to_string()),
+        ("data".into(), a.get("tokens").or_else(|| a.get("data")).unwrap_or("").to_string()),
+        ("mask_prompt".into(), src.mask_prompt().to_string()),
+    ];
+    if let Some(r) = a.get("resume") {
+        meta.push(("resumed_from".into(), r.to_string()));
+    }
+    if let Some((st, v)) = report.val.last() {
+        meta.push(("val_loss".into(), format!("{:.6}", v)));
+        meta.push(("val_step".into(), st.to_string()));
+    }
+    model
+        .save_with_meta(&c, Path::new(&out), &meta)
+        .unwrap_or_else(|e| die(format!("save {}: {}", out, e)));
     if let Some(p) = a.get("log") {
         write_train_log(p, &report);
         eprintln!("log: {}", p);
@@ -485,7 +511,32 @@ fn distill_cmd(argv: &[String]) {
     let mut teacher = Teacher { model: &tmodel, ctx: &mut tctx, n_params: tn };
     let val = load_val_dataset(&a, &tok, train_ctx, src.mask_prompt());
     let report = train(&model, &mut c, &ds, &tcfg_train, Some(&mut teacher), val.as_ref(), None, None);
-    model.save(&c, Path::new(&out)).unwrap_or_else(|e| die(format!("save {}: {}", out, e)));
+    let mut meta: Vec<(String, String)> = vec![
+        ("mode".into(), "distill".into()),
+        ("steps".into(), tcfg_train.steps.to_string()),
+        ("final_loss".into(), format!("{:.6}", report.losses.last().copied().unwrap_or(f32::NAN))),
+        ("seconds".into(), format!("{:.2}", report.seconds)),
+        ("seed".into(), tcfg_train.seed.to_string()),
+        ("lr".into(), format!("{:e}", tcfg_train.lr)),
+        ("batch".into(), tcfg_train.batch.to_string()),
+        ("ctx".into(), train_ctx.to_string()),
+        ("alpha".into(), alpha.to_string()),
+        ("temp_distill".into(), tcfg_train.distill_temp.to_string()),
+        ("teacher".into(), teacher_path.clone()),
+        ("tokenizer".into(), a.req("tokenizer")),
+        ("vocab".into(), tok.vocab_size().to_string()),
+        ("data".into(), a.get("tokens").or_else(|| a.get("data")).unwrap_or("").to_string()),
+    ];
+    if let Some(p) = a.get("student") {
+        meta.push(("resumed_from".into(), p.to_string()));
+    }
+    if let Some((st, v)) = report.val.last() {
+        meta.push(("val_loss".into(), format!("{:.6}", v)));
+        meta.push(("val_step".into(), st.to_string()));
+    }
+    model
+        .save_with_meta(&c, Path::new(&out), &meta)
+        .unwrap_or_else(|e| die(format!("save {}: {}", out, e)));
     if let Some(p) = a.get("log") {
         write_train_log(p, &report);
         eprintln!("log: {}", p);
@@ -784,6 +835,89 @@ fn eval_cmd(argv: &[String]) {
     );
 }
 
+/// Inference throughput: prefill at several lengths and per-token decode speed.
+fn bench_cmd(argv: &[String]) {
+    let a = Args::parse(argv);
+    let tok = load_tok(&a.req("tokenizer"));
+    let mut r = Runner::load(&a.req("model"));
+    let cfg = r.model.cfg.clone();
+    let v = cfg.vocab_size;
+    let prompt = a.get("prompt").unwrap_or("Привет!").to_string();
+    let prompt_ids = if a.has("raw") { tok.encode(&prompt) } else { tok.chat_prompt(&prompt) };
+    if prompt_ids.is_empty() {
+        die("bench: empty prompt".into());
+    }
+    println!(
+        "model: dim={} layers={} ctx={} vocab={} pool_threads={}",
+        cfg.dim,
+        cfg.n_layers,
+        cfg.ctx_len,
+        v,
+        vulpes_core::pool::pool().size()
+    );
+    for len in [16usize, 64, 128, 256, 512, 1024] {
+        if len > cfg.ctx_len {
+            continue;
+        }
+        let seq: Vec<u32> = (0..len).map(|i| prompt_ids[i % prompt_ids.len()] % v as u32).collect();
+        let reps = if len <= 128 {
+            5
+        } else if len <= 512 {
+            2
+        } else {
+            1
+        };
+        let mut best = f32::MAX;
+        for _ in 0..reps {
+            let mut cache = KvCache::new(&cfg);
+            let t0 = Instant::now();
+            let out = r.model.forward_cached(&r.ctx, &mut cache, &seq, 0);
+            let ms = t0.elapsed().as_secs_f32() * 1000.0;
+            std::hint::black_box(&out);
+            if ms < best {
+                best = ms;
+            }
+        }
+        println!("prefill len {:>4}: {:>8.1} ms  {:>8.0} tok/s", len, best, len as f32 / (best / 1000.0));
+    }
+    // Decode: greedy steps without early stop, to measure raw per-token throughput.
+    let gen = a.u("tokens", 64);
+    let prefill: Vec<u32> = if prompt_ids.len() > cfg.ctx_len {
+        prompt_ids[prompt_ids.len() - cfg.ctx_len..].to_vec()
+    } else {
+        prompt_ids.clone()
+    };
+    let mut cache = KvCache::new(&cfg);
+    let out = r.model.forward_cached(&r.ctx, &mut cache, &prefill, 0);
+    let mut last: Vec<f32> = out.data[out.data.len() - v..].to_vec();
+    let mut history = prefill.clone();
+    let mut sampler = Sampler::new(SampleOpts { temp: 0.0, ..Default::default() });
+    let mut rng = Rng::new(7);
+    let mut produced = 0usize;
+    let t0 = Instant::now();
+    for _ in 0..gen {
+        let recent = &history[history.len().saturating_sub(64)..];
+        let next = sampler.next(&last, recent, &mut rng);
+        if cache.len + 1 > cfg.ctx_len {
+            let drop = (cfg.ctx_len / 2).max(1).min(cache.len);
+            cache.shift(drop, cfg.rope_base);
+            history.drain(..drop);
+        }
+        let pos = cache.len;
+        let out = r.model.forward_cached(&r.ctx, &mut cache, &[next], pos);
+        history.push(next);
+        last = out.data[out.data.len() - v..].to_vec();
+        produced += 1;
+    }
+    let ms = t0.elapsed().as_secs_f32() * 1000.0;
+    println!(
+        "decode: {} tokens in {:.1} ms = {:.0} tok/s",
+        produced,
+        ms,
+        produced as f32 / (ms / 1000.0).max(1e-6)
+    );
+}
+
 fn serve_cmd(argv: &[String]) {
     let a = Args::parse(argv);
     let tok = load_tok(&a.req("tokenizer"));
@@ -901,7 +1035,7 @@ fn inspect_cmd(argv: &[String]) {
         println!("  types = {}", summary.join(", "));
     } else {
         let mut c = Ctx::new();
-        let m = Llama::load(&mut c, &p).unwrap_or_else(|e| die(format!("{}: {}", path, e)));
+        let (m, meta) = Llama::load_with_meta(&mut c, &p).unwrap_or_else(|e| die(format!("{}: {}", path, e)));
         println!("VULPES checkpoint {}", path);
         println!("  vocab = {}", m.cfg.vocab_size);
         println!("  dim = {}  layers = {}  heads = {}/{}  ffn = {}", m.cfg.dim, m.cfg.n_layers, m.cfg.n_heads, m.cfg.n_kv_heads, m.cfg.ffn_dim);
@@ -909,5 +1043,11 @@ fn inspect_cmd(argv: &[String]) {
         println!("  tie_embeddings = {}", m.cfg.tie_embeddings);
         println!("  params = {:.2}M", m.cfg.n_params() as f64 / 1e6);
         println!("  tensors = {}", m.param_list().len());
+        if !meta.is_empty() {
+            println!("  training metadata:");
+            for (k, v) in &meta {
+                println!("    {} = {}", k, v);
+            }
+        }
     }
 }

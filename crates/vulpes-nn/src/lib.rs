@@ -221,6 +221,12 @@ impl Llama {
     }
 
     pub fn save(&self, ctx: &Ctx, path: &Path) -> io::Result<()> {
+        self.save_with_meta(ctx, path, &[])
+    }
+
+    /// Checkpoint v2: config, optional `(key, value)` training metadata, then tensors.
+    /// `load` still reads v1 files (no metadata block).
+    pub fn save_with_meta(&self, ctx: &Ctx, path: &Path, meta: &[(String, String)]) -> io::Result<()> {
         if let Some(dir) = path.parent() {
             if !dir.as_os_str().is_empty() {
                 fs::create_dir_all(dir)?;
@@ -228,7 +234,7 @@ impl Llama {
         }
         let mut buf: Vec<u8> = Vec::new();
         buf.extend_from_slice(b"VULPESM1");
-        put_u32(&mut buf, 1);
+        put_u32(&mut buf, 2);
         let c = &self.cfg;
         put_u32(&mut buf, c.vocab_size as u32);
         put_u32(&mut buf, c.dim as u32);
@@ -240,6 +246,11 @@ impl Llama {
         put_f32(&mut buf, c.rope_base);
         put_f32(&mut buf, c.rms_eps);
         put_u32(&mut buf, c.tie_embeddings as u32);
+        put_u32(&mut buf, meta.len() as u32);
+        for (k, v) in meta {
+            put_str(&mut buf, k);
+            put_str(&mut buf, v);
+        }
 
         let params = self.param_list();
         put_u32(&mut buf, params.len() as u32);
@@ -258,6 +269,11 @@ impl Llama {
     }
 
     pub fn load(ctx: &mut Ctx, path: &Path) -> io::Result<Self> {
+        Ok(Self::load_with_meta(ctx, path)?.0)
+    }
+
+    /// Load a checkpoint (v1 or v2) and return it with its training metadata.
+    pub fn load_with_meta(ctx: &mut Ctx, path: &Path) -> io::Result<(Self, Vec<(String, String)>)> {
         let mut f = fs::File::open(path)?;
         let mut buf = Vec::new();
         f.read_to_end(&mut buf)?;
@@ -266,7 +282,7 @@ impl Llama {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "not a VULPESM1 checkpoint"));
         }
         let version = r.u32();
-        if version != 1 {
+        if version != 1 && version != 2 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported checkpoint version"));
         }
         let cfg = LlamaConfig {
@@ -281,6 +297,15 @@ impl Llama {
             rms_eps: r.f32(),
             tie_embeddings: r.u32() != 0,
         };
+        let mut meta: Vec<(String, String)> = Vec::new();
+        if version == 2 {
+            let n_meta = r.u32() as usize;
+            for _ in 0..n_meta {
+                let k = r.string();
+                let v = r.string();
+                meta.push((k, v));
+            }
+        }
         let n = r.u32() as usize;
         let mut map: HashMap<String, (Vec<usize>, Vec<f32>)> = HashMap::new();
         for _ in 0..n {
@@ -297,7 +322,8 @@ impl Llama {
             }
             map.insert(name, (shape, data));
         }
-        Self::from_tensor_map(ctx, cfg, &map)
+        let model = Self::from_tensor_map(ctx, cfg, &map)?;
+        Ok((model, meta))
     }
 
     /// Build parameter nodes from a name -> tensor map (checkpoint or GGUF).

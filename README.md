@@ -12,11 +12,11 @@
 | C + x86-64 ASM ядра (`--features native-kernels`) | `csrc/`, `asm/` | собираются clang'ом, тесты проходят |
 | Reverse-mode autograd (19 операций) | `vulpes-core` | gradcheck: 100 координат, max rel err 0.0083 |
 | Byte-level BPE: инкрементальный тренер (куча + пары→слова), энкодер с кэшем слов, `encode-file`; байт-в-байт как наивный | `vulpes-tokenizer` | готово |
-| LLAMA-модель, KV-кэш со скользящим окном, flash-attention в обучении (chunk 64) и chunked prefill (chunk 256), чекпоинты `.vpm`, сэмплирование (top-k/top-p/min-p/penalty/mirostat v2) | `vulpes-nn` | готово |
+| LLAMA-модель, KV-кэш со скользящим окном, flash-attention в обучении (chunk 64) и chunked prefill (chunk 256), чекпоинты `.vpm` v2 (с метаданными обучения), сэмплирование (top-k/top-p/min-p/penalty/mirostat v2) | `vulpes-nn` | готово |
 | GGUF v3 reader/writer: F32, F16, BF16, Q4_0/Q4_1/Q5_0/Q5_1/Q8_0, Q2_K..Q6_K; экспорт F32/F16/Q8_0/Q4_0/Q4_K/Q6_K; чтение потоково с диска | `vulpes-gguf` | готово, де-квант бит-в-бит с эталоном `gguf` |
 | Датасеты диалогов `U:/A:`, текста, `--tokens` id-файла; плоское хранение (окна — срезы), mmap id-файла (Windows), SFT-маска промпта | `vulpes-data` | готово |
 | AdamW (с сохранением состояния), warmup+cosine, CE / masked CE / KL, валидация, CSV-лог, resume | `vulpes-train` | готово |
-| CLI: tokenizer/train/distill/generate/chat/serve/export-gguf/inspect/eval/dump-tensor; JSON-грамматика (`--grammar json|json-object`) | `vulpes-cli` | готово |
+| CLI: tokenizer/train/distill/generate/chat/serve/export-gguf/inspect/eval/bench/dump-tensor; JSON-грамматика (`--grammar json|json-object`) | `vulpes-cli` | готово |
 | HTTP-сервер OpenAI API: `/v1/chat/completions`, `/v1/completions` (+SSE `stream: true`), `/v1/models`, `/health`; поток на соединение | `vulpes-cli` | готово |
 
 ## Первая модель
@@ -34,6 +34,16 @@
 Итог дистилляции (ученик 0.20M, 150 шагов, `alpha=0.5`, `T=2`): loss 13.56 → 1.86; на «Привет!» отвечает «Привет! Я — VULPES, небольшая русскоязычная модель.».
 
 Это тестовый прогон пайплайна, а не качественная модель. Масштабирование — вопрос данных и шагов.
+
+### Скорость инференса (`vulpes bench`, tiny 0.52M, ctx 128)
+
+| Режим | Замер |
+|---|---|
+| prefill 16 токенов | 0.4 мс (≈40 000 tok/s) |
+| prefill 128 токенов | 4.3 мс (≈29 600 tok/s) |
+| decode (по токену, KV-кэш) | ≈12 500 tok/s (64 токена за 5.1 мс) |
+
+Precision: время указано как минимум из нескольких прогонов на этом ПК.
 
 ### Скорость обучения (этот ПК, 16 потоков, ctx 256)
 
@@ -96,7 +106,7 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8080/v1/chat/completions -C
 
 Большие корпуса: `vulpes tokenizer encode-file --tokenizer models\ru.vbt --input corpus.txt --output corpus.ids` (u32 LE, ~18 МБ/с), затем `vulpes train --tokens corpus.ids ...` — корпус грузится сразу как плоский `Vec<u32>` (4 байта/токен), окна нарезаются срезами при сэмплировании, без копий (обычный LM-лосс, без SFT-маски и специальных токенов).
 
-Оценка на отложенном наборе: `vulpes eval --model models\tiny-ru.vpm --tokenizer models\ru.vbt --val-data data\ru_val.txt [--ctx N]` — val loss, perplexity, число последовательностей и tok/s (работает и с `.gguf`).
+Оценка на отложенном наборе: `vulpes eval --model models\tiny-ru.vpm --tokenizer models\ru.vbt --val-data data\ru_val.txt [--ctx N]` — val loss, perplexity, число последовательностей и tok/s (работает и с `.gguf`). Замер скорости инференса: `vulpes bench --model ... --tokenizer ... [--tokens 64]` (prefill на длинах 16..1024 и decode tok/s). `vulpes inspect --model m.vpm` показывает метаданные обучения (шаги, loss, seed, lr, токенизатор, val_loss, …).
 При заполнении `ctx_len` генерация и чат не останавливаются: половина окна отбрасывается, KV-кэш перебазируется (RoPE-поворот на `-drop`), история чата сдвигается вместе с ним.
 
 ### Дистилляция
@@ -161,6 +171,7 @@ cargo test -p vulpes-core --release --features native-kernels
 - `vulpes-core/tests/flash.rs` — flash-attention forward против эталонных ops, backward численно, независимость от размера блока (5 против 64)
 - `vulpes-core/tests/rope.rs` — кэш RoPE-таблиц против прямой формулы sin/cos, рост таблицы, поворот на −drop == RoPE на `p−drop`
 - `vulpes-nn/tests/sampler.rs` — mirostat v2: доминирующий токен побеждает, mu конечна; temp 0 — жадный
+- `vulpes-nn/tests/checkpoint.rs` — чекпоинт v2: метаданные и веса переживают save/load, пустые метаданные, обычный `load`
 - `vulpes-data/tests/window.rs` — плоские окна-срезы, маска выровнена по target, disable_mask, короткий корпус, `load_ids` через mmap (чтение окна, битый размер файла)
 - `vulpes-train/tests/parallel_batch.rs` — обучение с 3 воркерами совпадает с последовательным (loss и веса)
 - `vulpes-tokenizer/tests/bpe_equiv.rs` — инкрементальный BPE-тренер даёт байт-в-байт тот же словарь и список merge, что наивный (на `data/ru_chat.txt` и синтетике)
@@ -191,6 +202,7 @@ cargo test -p vulpes-core --release --features native-kernels
 - Mirostat v2 и JSON-грамматика доступны в CLI (`--mirostat 2`, `--grammar json|json-object`) и в HTTP-сервере (`"mirostat": 2, "tau", "eta"`, `"grammar"`); грамматика только JSON, без произвольных CFG
 - Кэш RoPE-таблиц растёт геометрически до максимально использованной позиции; для очень длинных контекстов (32K+) таблица занимает ~16 МБ на `(base, head_dim)`
 - Экспорт: F32/F16/Q8_0/Q4_0/Q4_K/Q6_K; K-кванты пишутся для тензоров с длиной строки, кратной 256 (иначе F16), нормы всегда F32; квантователи Q4_K/Q6_K — собственная реализация (не побитово как в llama-quantize), де-квант совпадает с эталоном бит-в-бит; `gemm_tn` в native-режиме однопоточный
+- Чекпоинт v2: метаданные (шаги, loss, seed, lr, токенизатор, val_loss и т.п.) — свободный набор пар key/value, который пишет CLI; `load` читает и v1, и v2; метаданные не влияют на загрузку весов
 - Resume в `train` продолжает LR-расписание с нуля (warmup и steps — параметры нового запуска), состояние AdamW (m, v, шаг) сохраняется в `<out>.opt` и подхватывается автоматически
 - GGUF-файл читается потоково (`File` + `seek` на тензор), целиком в память не грузится; пик RAM при загрузке учителя ≈ f32-веса (раньше ≈ 3×: файл + f32 + клон)
 - HTTP-сервер: поток на соединение без ограничения их числа, без системного токена в словаре; при одновременных запросах пул GEMM отдаёт воркеры одному вызывающему, остальные считают чанки инлайн (корректно, но без внутреннего параллелизма)
