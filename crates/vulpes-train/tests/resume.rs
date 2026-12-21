@@ -87,7 +87,7 @@ fn interrupted_then_resumed_matches_uninterrupted() {
         let mut rng = Rng::new(11);
         let model = Llama::init(&mut ctx, model_cfg(), &mut rng);
         let data = dataset();
-        let mut ckpt = |step: usize, _m: &Llama, _c: &Ctx, _o: &AdamW, _r: &Rng| {
+        let mut ckpt = |step: usize, _val: Option<f32>, _m: &Llama, _c: &Ctx, _o: &AdamW, _r: &Rng| {
             if step == 3 {
                 stop::request_stop();
             }

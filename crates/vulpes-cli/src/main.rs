@@ -179,6 +179,7 @@ Model shape comes from flags or --config <k=v file>:
 Training: --steps 600 (absolute target step) --batch 8 --lr 3e-3 --warmup 50 --seed 1337 --alpha 0 --temp 2
           --workers N (0 = auto: batch workers, each single-threaded; 1 = one batch, threaded GEMMs)
           --save-every N (periodic checkpoint model+.opt; Ctrl+C stops after current step and saves)
+          --save-best (also keep <out>.best.vpm + .opt at the lowest val loss); --patience N (early stop after N evals without val improvement)
           --resume model.vpm (weights + model.vpm.opt: AdamW m/v/t, schedule step, RNG — exact continuation)
           --val-data val.txt --eval-every 50 --log train.csv
           --mask-prompt 0|1 (SFT loss only on answers, default 1 for chat data)
@@ -715,7 +716,18 @@ fn train_cmd(argv: &[String]) {
     let ckpt_opt = opt_out_s.clone();
     let ckpt_meta = meta0.clone();
     let ckpt_opt_on = !a.has("no-opt-state");
-    let mut ckpt = |step: usize, m: &Llama, cx: &Ctx, opt: &AdamW, r: &Rng| {
+    let save_best = a.has("save-best");
+    let patience = a.u("patience", 0);
+    let best_out = if let Some(stem) = out.strip_suffix(".vpm") {
+        format!("{}.best.vpm", stem)
+    } else {
+        format!("{}.best", out)
+    };
+    let best_opt = format!("{}.opt", best_out);
+    let mut best_val = f32::INFINITY;
+    let mut best_step = 0usize;
+    let mut bad_evals = 0usize;
+    let mut ckpt = |step: usize, val: Option<f32>, m: &Llama, cx: &Ctx, opt: &AdamW, r: &Rng| {
         let mut meta = ckpt_meta.clone();
         meta.push(("steps_done".into(), step.to_string()));
         if let Err(e) = m.save_with_meta(cx, Path::new(&ckpt_out), &meta) {
@@ -728,6 +740,38 @@ fn train_cmd(argv: &[String]) {
             }
         }
         eprintln!("checkpoint: step {} saved -> {}", step, ckpt_out);
+        if save_best {
+            if let Some(v) = val {
+                if v < best_val - 1e-6 {
+                    best_val = v;
+                    best_step = step;
+                    bad_evals = 0;
+                    let mut bmeta = ckpt_meta.clone();
+                    bmeta.push(("steps_done".into(), step.to_string()));
+                    bmeta.push(("val_loss".into(), format!("{:.6}", v)));
+                    bmeta.push(("best".into(), "true".into()));
+                    if let Err(e) = m.save_with_meta(cx, Path::new(&best_out), &bmeta) {
+                        eprintln!("warning: best save {}: {}", best_out, e);
+                    }
+                    if ckpt_opt_on {
+                        let st = RunState { sched_step: step, rng: r.state() };
+                        if let Err(e) = opt.save_state(Path::new(&best_opt), &st) {
+                            eprintln!("warning: best opt state {}: {}", best_opt, e);
+                        }
+                    }
+                    eprintln!("best: step {} val {:.4} (ppl {:.1}) saved -> {}", step, v, v.exp(), best_out);
+                } else {
+                    bad_evals += 1;
+                    if patience > 0 && bad_evals >= patience {
+                        eprintln!(
+                            "early stop: val did not improve for {} evals (best {:.4} at step {})",
+                            bad_evals, best_val, best_step
+                        );
+                        vulpes_core::stop::request_stop();
+                    }
+                }
+            }
+        }
     };
 
     ctrlc::install();
@@ -845,7 +889,7 @@ fn distill_cmd(argv: &[String]) {
     let ckpt_opt = opt_out_s.clone();
     let ckpt_meta = meta0.clone();
     let ckpt_opt_on = !a.has("no-opt-state");
-    let mut ckpt = |step: usize, m: &Llama, cx: &Ctx, opt: &AdamW, r: &Rng| {
+    let mut ckpt = |step: usize, _val: Option<f32>, m: &Llama, cx: &Ctx, opt: &AdamW, r: &Rng| {
         let mut meta = ckpt_meta.clone();
         meta.push(("steps_done".into(), step.to_string()));
         if let Err(e) = m.save_with_meta(cx, Path::new(&ckpt_out), &meta) {

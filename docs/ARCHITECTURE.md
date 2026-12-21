@@ -329,7 +329,7 @@ causal_softmax → matmul` в `Llama::forward`:
 - `cfg.steps` — абсолютная цель: при resume цикл идёт `sched_step..steps`, `lr_at(step)` и
   `Rng::from_state` восстанавливают расписание и поток батчей; `workers=1` даёт побитово тот же
   результат, что непрерывный прогон (тест `crates/vulpes-train/tests/resume.rs`).
-- `--save-every N` вызывает колбэк `CheckpointFn(step, &Llama, &Ctx, &AdamW, &Rng)`; CLI в нём пишет
+- `--save-every N` вызывает колбэк `CheckpointFn(step, Option<f32> latest_val, &Llama, &Ctx, &AdamW, &Rng)`; CLI в нём пишет
   `.vpm` (атомарно: temp + rename) и `.opt`.
 - Ctrl+C: `SetConsoleCtrlHandler` в CLI; первый сигнал → `vulpes_core::stop::request_stop()`, цикл
   достраивает шаг, сохраняет состояние и выходит с `TrainReport::interrupted = true`; второй сигнал —

@@ -267,8 +267,10 @@ fn lr_at(step: usize, cfg: &TrainConfig) -> f32 {
     lo + 0.5 * (cfg.lr - lo) * (1.0 + (std::f32::consts::PI * p).cos())
 }
 
-/// Callback invoked at periodic checkpoints with the current step (global).
-pub type CheckpointFn<'a> = &'a mut dyn FnMut(usize, &Llama, &Ctx, &AdamW, &Rng);
+/// Callback invoked at periodic checkpoints with the current step (global) and
+/// the latest validation loss (if validation has run); used to save checkpoints
+/// and optionally the best-by-val model.
+pub type CheckpointFn<'a> = &'a mut dyn FnMut(usize, Option<f32>, &Llama, &Ctx, &AdamW, &Rng);
 
 /// Trains in place. `cfg.steps` is the ABSOLUTE target step: when resuming from a
 /// VULPESO2 optimizer state, training continues from its `sched_step` to `cfg.steps`
@@ -323,6 +325,7 @@ pub fn train(
     let mut val_losses: Vec<(usize, f32)> = Vec::new();
     let mut interrupted = false;
     let mut total_tokens = 0usize;
+    let mut last_val: Option<f32> = None;
     let start = Instant::now();
     let v = model.cfg.vocab_size;
     let auto_workers = vulpes_core::pool::pool().size().min(cfg.batch.max(1));
@@ -449,12 +452,13 @@ pub fn train(
             if cfg.eval_every > 0 && (step + 1) % cfg.eval_every == 0 {
                 let vloss = eval_loss(model, ctx, vd);
                 val_losses.push((step + 1, vloss));
+                last_val = Some(vloss);
                 eprintln!("           val   {:>5}  loss {:.4}  ppl {:.1}", step + 1, vloss, vloss.exp());
             }
         }
         if let Some(cb) = ckpt.as_deref_mut() {
             if cfg.save_every > 0 && (step + 1) % cfg.save_every == 0 && step + 1 < cfg.steps {
-                cb(step + 1, model, ctx, &opt, &rng);
+                cb(step + 1, last_val, model, ctx, &opt, &rng);
             }
         }
         if vulpes_core::stop::stop_requested() {
