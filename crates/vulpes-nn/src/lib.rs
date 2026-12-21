@@ -520,6 +520,38 @@ fn rope_rotate_in_place(x: &mut [f32], base: f32, delta: f32) {
     }
 }
 
+/// Queries processed per attention block during prefill. Keeps the score matrix
+/// at [H, ATTN_CHUNK, total] instead of [H, T, total] (memory O(chunk * total)).
+const ATTN_CHUNK: usize = 256;
+
+/// Causal attention with the same math as matmul(q, kt) -> softmax -> matmul(p, v),
+/// but computed in query blocks. `q0` is the absolute position of query 0.
+fn chunked_attention(q: &Tensor, kt: &Tensor, v: &Tensor, q0: usize, scale: f32) -> Tensor {
+    let (h, t, d) = (q.shape[0], q.shape[1], q.shape[2]);
+    let mut out = Tensor::zeros(&[h, t, d]);
+    let mut b = 0usize;
+    while b < t {
+        let bl = ATTN_CHUNK.min(t - b);
+        let mut qb = Tensor::zeros(&[h, bl, d]);
+        for hi in 0..h {
+            let src = (hi * t + b) * d;
+            let dst = hi * bl * d;
+            qb.data[dst..dst + bl * d].copy_from_slice(&q.data[src..src + bl * d]);
+        }
+        let scores = ops::matmul(&qb, kt);
+        let scores = ops::mul_scalar(&scores, scale);
+        let p = ops::causal_softmax_offset(&scores, q0 + b);
+        let o = ops::matmul(&p, v);
+        for hi in 0..h {
+            let dst = (hi * t + b) * d;
+            let src = hi * bl * d;
+            out.data[dst..dst + bl * d].copy_from_slice(&o.data[src..src + bl * d]);
+        }
+        b += bl;
+    }
+    out
+}
+
 impl Llama {
     /// Inference forward with KV cache. Processes `tokens` at absolute positions
     /// pos0..pos0+T (pos0 must equal cache.len), appends K/V, returns logits [T, V].
@@ -573,10 +605,7 @@ impl Llama {
             let k = ops::repeat_kv(&kf, rep);
             let v = ops::repeat_kv(&vf, rep);
             let kt = ops::transpose_hd(&k);
-            let scores = ops::matmul(&q, &kt);
-            let scores = ops::mul_scalar(&scores, scale);
-            let p = ops::causal_softmax_offset(&scores, total - t);
-            let o = ops::matmul(&p, &v);
+            let o = chunked_attention(&q, &kt, &v, pos0, scale);
             let o = ops::merge_heads(&o, h);
             let o = ops::linear(&o, params.data(l.wo));
             x = ops::add(&x, &o);

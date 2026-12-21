@@ -1,8 +1,11 @@
 //! AdamW + training/distillation loop. Manual backprop through vulpes-core.
 
+use std::fs;
+use std::io;
+use std::path::Path;
 use std::time::Instant;
 
-use vulpes_core::{Ctx, Rng, Tensor};
+use vulpes_core::{ops, Ctx, Rng, Tensor};
 use vulpes_data::Dataset;
 use vulpes_nn::Llama;
 
@@ -17,6 +20,7 @@ pub struct TrainConfig {
     pub weight_decay: f32,
     pub grad_clip: f32,
     pub log_every: usize,
+    pub eval_every: usize,
     pub seed: u64,
     pub distill_alpha: f32,
     pub distill_temp: f32,
@@ -34,6 +38,7 @@ impl Default for TrainConfig {
             weight_decay: 0.1,
             grad_clip: 1.0,
             log_every: 20,
+            eval_every: 50,
             seed: 1337,
             distill_alpha: 0.0,
             distill_temp: 2.0,
@@ -83,6 +88,102 @@ impl AdamW {
             }
         }
     }
+
+    /// Binary optimizer state: "VULPESO1", step counter, then (m, v) per parameter.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let mut b: Vec<u8> = Vec::with_capacity(16 + self.m.iter().map(|x| x.len() * 8 + 4).sum::<usize>());
+        b.extend_from_slice(b"VULPESO1");
+        b.extend_from_slice(&self.t.to_le_bytes());
+        b.extend_from_slice(&(self.m.len() as u32).to_le_bytes());
+        for (mi, vi) in self.m.iter().zip(self.v.iter()) {
+            b.extend_from_slice(&(mi.len() as u32).to_le_bytes());
+            for x in mi {
+                b.extend_from_slice(&x.to_le_bytes());
+            }
+            for x in vi {
+                b.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        if let Some(dir) = path.parent() {
+            if !dir.as_os_str().is_empty() {
+                fs::create_dir_all(dir)?;
+            }
+        }
+        fs::write(path, b)
+    }
+
+    pub fn load(&mut self, path: &Path) -> io::Result<()> {
+        let b = fs::read(path)?;
+        let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_string());
+        if b.len() < 16 || &b[..8] != b"VULPESO1" {
+            return Err(bad("not a VULPESO1 optimizer state"));
+        }
+        let t = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+        let n = u32::from_le_bytes([b[12], b[13], b[14], b[15]]) as usize;
+        if n != self.m.len() {
+            return Err(bad("optimizer state parameter count mismatch"));
+        }
+        let mut p = 16usize;
+        for k in 0..n {
+            if p + 4 > b.len() {
+                return Err(bad("truncated optimizer state"));
+            }
+            let len = u32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]) as usize;
+            p += 4;
+            if len != self.m[k].len() || p + len * 8 > b.len() {
+                return Err(bad("optimizer state shape mismatch"));
+            }
+            for i in 0..len {
+                self.m[k][i] = f32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]);
+                p += 4;
+            }
+            for i in 0..len {
+                self.v[k][i] = f32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]);
+                p += 4;
+            }
+        }
+        self.t = t;
+        Ok(())
+    }
+}
+
+/// What a training run produced, for logging.
+pub struct TrainReport {
+    pub losses: Vec<f32>,
+    pub lrs: Vec<f32>,
+    /// (step, mean loss) at evaluation points.
+    pub val: Vec<(usize, f32)>,
+    pub seconds: f32,
+}
+
+/// Mean loss over the whole dataset without gradients (validation/perplexity).
+pub fn eval_loss(model: &Llama, ctx: &mut Ctx, data: &Dataset) -> f32 {
+    let n_params = model.param_ids().len();
+    let mut total = 0.0f32;
+    let mut count = 0usize;
+    for i in 0..data.len() {
+        let seq = &data.seqs[i];
+        let mask = &data.masks[i];
+        ctx.truncate(n_params);
+        let input = &seq[..data.ctx];
+        let target = &seq[1..=data.ctx];
+        let m = &mask[1..=data.ctx];
+        let logits = model.forward(ctx, input);
+        let ld = ctx.data(logits);
+        let loss = if m.iter().any(|&x| x == 0) {
+            ops::cross_entropy_masked(ld, target, m).0.data[0]
+        } else {
+            ops::cross_entropy(ld, target).0.data[0]
+        };
+        total += loss;
+        count += 1;
+    }
+    ctx.truncate(n_params);
+    if count == 0 {
+        f32::NAN
+    } else {
+        total / count as f32
+    }
 }
 
 pub struct Teacher<'a> {
@@ -111,27 +212,43 @@ fn lr_at(step: usize, cfg: &TrainConfig) -> f32 {
     lo + 0.5 * (cfg.lr - lo) * (1.0 + (std::f32::consts::PI * p).cos())
 }
 
-/// Trains in place. Returns per-step losses (before the optimizer step).
+/// Trains in place. Returns per-step losses (before the optimizer step), learning
+/// rates, validation losses and elapsed time. Optional AdamW state is loaded from
+/// `opt_in` and saved to `opt_out` so a run can be resumed exactly.
 pub fn train(
     model: &Llama,
     ctx: &mut Ctx,
     data: &Dataset,
     cfg: &TrainConfig,
     mut teacher: Option<&mut Teacher>,
-) -> Vec<f32> {
+    val: Option<&Dataset>,
+    opt_in: Option<&Path>,
+    opt_out: Option<&Path>,
+) -> TrainReport {
     let params = model.param_ids();
-    let n_params = ctx.len();
+    let n_params = params.len();
     let mut opt = AdamW::new(ctx, &params, cfg.weight_decay);
+    if let Some(p) = opt_in {
+        match opt.load(p) {
+            Ok(()) => eprintln!("optimizer state loaded from {} (step {})", p.display(), opt.t),
+            Err(e) => eprintln!("warning: optimizer state {}: {}", p.display(), e),
+        }
+    }
     let mut rng = Rng::new(cfg.seed);
     let mut losses = Vec::with_capacity(cfg.steps);
+    let mut lrs = Vec::with_capacity(cfg.steps);
+    let mut val_losses: Vec<(usize, f32)> = Vec::new();
     let start = Instant::now();
     let v = model.cfg.vocab_size;
 
     for step in 0..cfg.steps {
         let lr = lr_at(step, cfg);
+        lrs.push(lr);
         let batch = data.sample(&mut rng, cfg.batch);
         let mut step_loss = 0.0f32;
         let mut tok_count = 0usize;
+        // Gradients are accumulated over the samples of this step only.
+        ctx.zero_grads();
 
         for (input, target, mask) in &batch {
             ctx.truncate(n_params);
@@ -187,6 +304,18 @@ pub fn train(
                 elapsed
             );
         }
+        if let Some(vd) = val {
+            if cfg.eval_every > 0 && (step + 1) % cfg.eval_every == 0 {
+                let vloss = eval_loss(model, ctx, vd);
+                val_losses.push((step + 1, vloss));
+                eprintln!("           val   {:>5}  loss {:.4}  ppl {:.1}", step + 1, vloss, vloss.exp());
+            }
+        }
     }
-    losses
+    if let Some(p) = opt_out {
+        if let Err(e) = opt.save(p) {
+            eprintln!("warning: save optimizer state {}: {}", p.display(), e);
+        }
+    }
+    TrainReport { losses, lrs, val: val_losses, seconds: start.elapsed().as_secs_f32() }
 }

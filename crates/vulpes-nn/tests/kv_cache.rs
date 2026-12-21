@@ -78,6 +78,51 @@ fn cached_matches_full_forward() {
 }
 
 #[test]
+fn chunked_prefill_matches_full_forward() {
+    // T > ATTN_CHUNK (256) exercises several attention blocks with different masks.
+    let cfg = LlamaConfig {
+        vocab_size: 64,
+        dim: 32,
+        n_layers: 2,
+        n_heads: 4,
+        n_kv_heads: 2,
+        ffn_dim: 64,
+        ctx_len: 320,
+        rope_base: 10_000.0,
+        rms_eps: 1e-5,
+        tie_embeddings: false,
+    };
+    let mut ctx = Ctx::new();
+    let mut rng = Rng::new(41);
+    let model = Llama::init(&mut ctx, cfg.clone(), &mut rng);
+    let t = 300usize;
+    let tokens: Vec<u32> = (0..t).map(|_| rng.usize_below(cfg.vocab_size) as u32).collect();
+    let v = cfg.vocab_size;
+    let logits = model.forward(&mut ctx, &tokens);
+    let full = ctx.data(logits).data.clone();
+
+    let mut cache = KvCache::new(&cfg);
+    let out = model.forward_cached(&ctx, &mut cache, &tokens, 0);
+    let d = max_diff(&out.data, &full);
+    assert!(d < 5e-4, "chunked prefill mismatch {}", d);
+
+    // Incremental tail after the chunked prompt must also match.
+    let extra: Vec<u32> = (0..5).map(|_| rng.usize_below(cfg.vocab_size) as u32).collect();
+    let mut all = tokens.clone();
+    all.extend_from_slice(&extra);
+    let logits2 = model.forward(&mut ctx, &all);
+    let full2 = ctx.data(logits2).data.clone();
+    let mut last_row_ok = Vec::new();
+    for (i, &tok) in extra.iter().enumerate() {
+        let pos = tokens.len() + i;
+        let out = model.forward_cached(&ctx, &mut cache, &[tok], pos);
+        last_row_ok.push(max_diff(&out.data, &full2[(pos * v)..(pos + 1) * v]));
+    }
+    let worst = last_row_ok.iter().cloned().fold(0.0f32, f32::max);
+    assert!(worst < 5e-4, "tail after chunked prefill mismatch {}", worst);
+}
+
+#[test]
 fn shift_rebases_window() {
     // One layer makes the shifted cache exactly equal to a fresh forward over the window.
     // With more layers, deeper layers keep hidden states computed with the dropped context.

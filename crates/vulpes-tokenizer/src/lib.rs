@@ -4,7 +4,8 @@
 //! This mirrors GPT-2/llama.cpp `tokenizer.ggml.model = "gpt2"` so exported models
 //! load in llama.cpp and Minerva without conversion.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -115,32 +116,113 @@ impl Tokenizer {
             freqs.push(n);
         }
 
-        for step in 0..target_merges {
-            let mut pair_counts: HashMap<(u32, u32), u64> = HashMap::new();
-            for (w, f) in words.iter().zip(freqs.iter()) {
-                for p in w.windows(2) {
-                    *pair_counts.entry((p[0], p[1])).or_insert(0) += *f;
-                }
+        // Incremental BPE: pair counts, pair -> word-index sets and a lazy max-heap.
+        // Produces exactly the same merges as a full rescan each step (ties: smaller pair).
+        let mut pair_counts: HashMap<(u32, u32), u64> = HashMap::new();
+        let mut where_: HashMap<(u32, u32), HashSet<usize>> = HashMap::new();
+        for (wi, w) in words.iter().enumerate() {
+            let f = freqs[wi];
+            for p in w.windows(2) {
+                let pair = (p[0], p[1]);
+                *pair_counts.entry(pair).or_insert(0) += f;
+                where_.entry(pair).or_default().insert(wi);
             }
-            let best = pair_counts
-                .iter()
-                .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
-                .map(|(p, c)| (*p, *c));
-            let (pair, count) = match best {
+        }
+        let mut heap: BinaryHeap<(u64, Reverse<(u32, u32)>)> = pair_counts
+            .iter()
+            .filter(|(_, &c)| c >= 2)
+            .map(|(&p, &c)| (c, Reverse(p)))
+            .collect();
+
+        for step in 0..target_merges {
+            let next = loop {
+                match heap.pop() {
+                    None => break None,
+                    Some((cnt, Reverse(pair))) => match pair_counts.get(&pair).copied() {
+                        Some(cur) if cur == cnt => {
+                            if cur < 2 {
+                                break None;
+                            }
+                            break Some((pair, cur));
+                        }
+                        Some(cur) if cur >= 2 => heap.push((cur, Reverse(pair))),
+                        _ => {}
+                    },
+                }
+            };
+            let (pair, count) = match next {
                 Some(v) => v,
                 None => break,
             };
-            if count < 2 {
-                break;
-            }
             let new_id = tok.tokens.len() as u32;
             let mut bytes = tok.tokens[pair.0 as usize].clone();
             bytes.extend_from_slice(&tok.tokens[pair.1 as usize]);
             tok.tokens.push(bytes);
             tok.merges.push(pair);
             tok.ranks.insert(pair, tok.merges.len() - 1);
-            for w in words.iter_mut() {
-                apply_merge(w, pair, new_id);
+
+            let affected: Vec<usize> =
+                where_.get(&pair).map(|s| s.iter().copied().collect()).unwrap_or_default();
+            for wi in affected {
+                let w = words[wi].clone();
+                if !w.windows(2).any(|p| p[0] == pair.0 && p[1] == pair.1) {
+                    if let Some(s) = where_.get_mut(&pair) {
+                        s.remove(&wi);
+                    }
+                    continue;
+                }
+                let f = freqs[wi];
+                let mut old_mult: HashMap<(u32, u32), u64> = HashMap::new();
+                for p in w.windows(2) {
+                    *old_mult.entry((p[0], p[1])).or_insert(0) += 1;
+                }
+                for (op, k) in &old_mult {
+                    let zero = match pair_counts.get_mut(op) {
+                        Some(c) => {
+                            *c = c.saturating_sub(f * k);
+                            *c == 0
+                        }
+                        None => false,
+                    };
+                    if zero {
+                        pair_counts.remove(op);
+                        where_.remove(op);
+                    }
+                }
+                let mut nw: Vec<u32> = Vec::with_capacity(w.len());
+                let mut i = 0;
+                while i < w.len() {
+                    if i + 1 < w.len() && w[i] == pair.0 && w[i + 1] == pair.1 {
+                        nw.push(new_id);
+                        i += 2;
+                    } else {
+                        nw.push(w[i]);
+                        i += 1;
+                    }
+                }
+                let mut new_mult: HashMap<(u32, u32), u64> = HashMap::new();
+                for p in nw.windows(2) {
+                    *new_mult.entry((p[0], p[1])).or_insert(0) += 1;
+                }
+                for op in old_mult.keys() {
+                    if !new_mult.contains_key(op) {
+                        if let Some(s) = where_.get_mut(op) {
+                            s.remove(&wi);
+                        }
+                    }
+                }
+                for (np, k) in &new_mult {
+                    *pair_counts.entry(*np).or_insert(0) += f * k;
+                    where_.entry(*np).or_default().insert(wi);
+                }
+                for cp in old_mult.keys().chain(new_mult.keys()) {
+                    if let Some(&c) = pair_counts.get(cp) {
+                        if c >= 2 {
+                            heap.push((c, Reverse(*cp)));
+                        }
+                    }
+                }
+                words[wi] = nw;
             }
             if log && (step + 1) % 128 == 0 {
                 eprintln!("  merge {}/{}: {:?} count={}", step + 1, target_merges, pair, count);

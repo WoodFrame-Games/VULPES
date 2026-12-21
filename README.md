@@ -11,11 +11,11 @@
 | Тензоры + AVX2/FMA GEMM (Rust intrinsics), пул потоков | `vulpes-core` | готово |
 | C + x86-64 ASM ядра (`--features native-kernels`) | `csrc/`, `asm/` | собираются clang'ом, тесты проходят |
 | Reverse-mode autograd (17 операций) | `vulpes-core` | gradcheck: 100 координат, max rel err 0.0083 |
-| Byte-level BPE (обучение, encode/decode, specials) | `vulpes-tokenizer` | готово |
-| LLAMA-модель, KV-кэш со скользящим окном, чекпоинты `.vpm`, сэмплирование (top-k/top-p/min-p/penalty) | `vulpes-nn` | готово |
+| Byte-level BPE: инкрементальный тренер (куча + пары→слова), байт-в-байт как наивный | `vulpes-tokenizer` | готово |
+| LLAMA-модель, KV-кэш со скользящим окном, chunked prefill, чекпоинты `.vpm`, сэмплирование (top-k/top-p/min-p/penalty) | `vulpes-nn` | готово |
 | GGUF v3 reader/writer: F32, F16, BF16, Q4_0/Q4_1/Q5_0/Q5_1/Q8_0, Q2_K..Q6_K; экспорт F32/F16/Q8_0/Q4_0 | `vulpes-gguf` | готово, де-квант бит-в-бит с эталоном `gguf` |
 | Датасеты диалогов `U:/A:` и текста, SFT-маска промпта | `vulpes-data` | готово |
-| AdamW, warmup+cosine, CE / masked CE и KL-дистилляция | `vulpes-train` | готово |
+| AdamW (с сохранением состояния), warmup+cosine, CE / masked CE / KL, валидация, CSV-лог, resume | `vulpes-train` | готово |
 | CLI: tokenizer/train/distill/generate/chat/serve/export-gguf/inspect/dump-tensor | `vulpes-cli` | готово |
 | HTTP-сервер OpenAI API: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health` | `vulpes-cli` | готово |
 
@@ -25,8 +25,9 @@
 
 - 0.52M параметров: `dim=128`, `layers=2`, `heads=4`, `kv-heads=2`, `ffn=384`, `ctx=128`, `vocab=1024`
 - обучение на `data/ru_chat.txt` (129 пар «вопрос-ответ», 20 КБ)
-- 400 шагов, loss 6.8 → 0.0042 (SFT-маска: лосс считается только по ответам ассистента), **50 с** на 16 потоках (≈7000–8700 tok/s; один поток ≈5600 tok/s)
-- отвечает по-русски: на «Привет!» выдаёт «Привет! Я — VULPES, небольшая русскоязычная модель. Чем могу помочь?», на остальные вопросы — частично связный русский текст; на «Кто ты?» в многоходовом чате — «Я зовут VULPES…»
+- 400 шагов, loss 6.8 → 0.0006 (SFT-маска: лосс только по ответам ассистента), **49 с** на 16 потоках (≈8400 tok/s; один поток ≈5600 tok/s)
+  - здесь же исправлен баг: градиенты параметров не обнулялись между шагами и накапливались (Adam к этому частично устойчив, поэтому потери росли плавно, но loss был 0.0042 вместо 0.0006); теперь `zero_grads()` вызывается на каждом шаге
+- отвечает по-русски: на «Привет!» выдаёт «Привет! Я — VULPES, небольшая русскоязычная модель. Чем могу помочь?», на остальные вопросы — фразы из корпуса, часто по теме («SIMD — это параллельная обработка нескольких чисел одной инструкцией», «Столица Германии — Берлин»)
 
 `--mask-prompt 0` (или `mask-prompt = 0` в конфиге) возвращает обычный LM-лосс по всем токенам.
 
@@ -43,8 +44,9 @@ cargo build --release -p vulpes-cli
 # 2. Токенизатор
 .\target\release\vulpes.exe tokenizer train --data data\ru_chat.txt --vocab 1024 --out models\ru.vbt
 
-# 3. Обучение с нуля
-.\target\release\vulpes.exe train --config configs\tiny-ru.kv --data data\ru_chat.txt --tokenizer models\ru.vbt --out models\tiny-ru.vpm
+# 3. Обучение с нуля (+ валидация, CSV-лог, resume с состоянием AdamW)
+.\target\release\vulpes.exe train --config configs\tiny-ru.kv --data data\ru_chat.txt --tokenizer models\ru.vbt --out models\tiny-ru.vpm --val-data data\ru_val.txt --eval-every 50 --log models\train_log.csv
+.\target\release\vulpes.exe train --config configs\tiny-ru.kv --data data\ru_chat.txt --tokenizer models\ru.vbt --resume models\tiny-ru.vpm --steps 100 --out models\tiny-ru-2.vpm   # подхватит models\tiny-ru.vpm.opt
 
 # 4. Генерация (KV-кэш, ~25 мс на 70 токенов вместе со стартом процесса)
 .\target\release\vulpes.exe generate --model models\tiny-ru.vpm --tokenizer models\ru.vbt --prompt "Привет!" --tokens 80 --temp 0.2 --top-k 20 --top-p 0.95
@@ -135,7 +137,8 @@ cargo test -p vulpes-core --release --features native-kernels
 - `vulpes-core/tests/loss_grad.rs` — CE и KL backward численно
 - `vulpes-core/tests/simd.rs` — GEMM против наивной реализации (размеры не кратны 8, большой размер для многопоточного пути)
 - `vulpes-train/tests/gradcheck.rs` — сквозной gradcheck всей LLAMA: CE + KL, 100 координат
-- `vulpes-nn/tests/kv_cache.rs` — инкрементальный декод с KV-кэшем против полного forward (по токену, неравномерными чанками, после reset, сдвиг окна `shift`)
+- `vulpes-tokenizer/tests/bpe_equiv.rs` — инкрементальный BPE-тренер даёт байт-в-байт тот же словарь и список merge, что наивный (на `data/ru_chat.txt` и синтетике)
+- `vulpes-nn/tests/kv_cache.rs` — префилл длиннее `ATTN_CHUNK` (300 токенов) и хвост после него совпадают с полным forward; `shift` окна
 - `vulpes-nn` unit-тест — K после сдвига окна совпадает со свежим префиллом окна
 - `vulpes-core/tests/loss_grad.rs::masked_ce_grad` — masked CE численно, нулевой градиент на маскированных позициях
 - `vulpes-gguf` unit-тест — реальный Q5_K-блок из llama-quantize против эталона
@@ -154,9 +157,10 @@ cargo test -p vulpes-core --release --features native-kernels
 ## Ограничения текущей версии
 
 - Скользящее окно: RoPE-перебазирование точно для ключей первого слоя; на глубоких слоях скрытые состояния хранимых токенов посчитаны со старым контекстом (стандартное приближение KV-cache shift)
-- Внимание материализует матрицу `[H, T, T]` — для ctx > 2K нужен flash-вариант
-- Токенизатор: BPE-энкодер O(n²) на чанк, без инкрементального кэша
+- Chunked attention работает в инференсе/префилле (`ATTN_CHUNK = 256`, память O(H·chunk·total)); обучение по-прежнему материализует матрицу `[H, T, T]` — flash-attention с обратным проходом ещё впереди
+- Токенизатор: тренер инкрементальный (5 МБ / 40K уникальных слов / 4096 vocab: 7.6 с → 3.5 с, результат идентичен), энкодер по-прежнему O(n²) на чанк
 - K-кванты (Q2_K..Q6_K) поддержаны только на чтение; экспорт — F32/F16/Q8_0/Q4_0; `gemm_tn` в native-режиме однопоточный
+- Resume в `train` продолжает LR-расписание с нуля (warmup и steps — параметры нового запуска), состояние AdamW (m, v, шаг) сохраняется в `<out>.opt` и подхватывается автоматически
 - HTTP-сервер однопоточный, без стриминга (SSE) и без системного промпта (нет системного токена в словаре)
 - Учитель и ученик должны использовать одинаковый токенизатор
 - Модель `tiny-ru` — демо пайплайна, не ассистент

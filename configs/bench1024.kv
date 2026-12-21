@@ -1,0 +1,20 @@
+# Benchmark model for long-context prefill (ctx 1024). Used to measure chunked attention.
+dim = 384
+layers = 4
+heads = 8
+kv-heads = 4
+ffn = 1024
+ctx = 1024
+rope-base = 10000
+eps = 1e-5
+tie = 1
+
+steps = 2
+batch = 1
+lr = 1e-4
+warmup = 1
+min-lr-ratio = 0.1
+wd = 0.0
+clip = 1.0
+log-every = 1
+seed = 3

@@ -13,7 +13,7 @@ use vulpes_data::Dataset;
 use vulpes_gguf::{ggml_type_name, llama_meta, model_tensors, read_gguf, write_gguf, MetaValue, Quant};
 use vulpes_nn::{sample, KvCache, Llama, LlamaConfig, SampleOpts};
 use vulpes_tokenizer::Tokenizer;
-use vulpes_train::{train, Teacher, TrainConfig};
+use vulpes_train::{train, Teacher, TrainConfig, TrainReport};
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -114,6 +114,9 @@ fn help() {
 Model shape comes from flags or --config <k=v file>:
   --dim 256 --layers 4 --heads 8 --kv-heads 4 --ffn 704 --ctx 256
 Training: --steps 600 --batch 8 --lr 3e-3 --warmup 50 --seed 1337 --alpha 0 --temp 2
+          --resume model.vpm (weights + model.vpm.opt optimizer state if present)
+          --val-data val.txt --eval-every 50 --log train.csv
+          --mask-prompt 0|1 (SFT loss only on answers, default 1 for chat data)
 Sampling: --temp 0.8 --top-k 40 --top-p 0.95 --min-p 0 --penalty 1.15 --seed 42
 Export:   --quant f16|f32|q8_0|q4_0 (default f16; --f32 is shorthand for f32; norms stay F32)
 "#
@@ -255,6 +258,7 @@ impl<'a> CfgSrc<'a> {
             weight_decay: self.f("wd", 0.1),
             grad_clip: self.f("clip", 1.0),
             log_every: self.u("log-every", 20),
+            eval_every: self.u("eval-every", 50),
             seed: self.u("seed", 1337) as u64,
             distill_alpha: self.f("alpha", 0.0),
             distill_temp: self.f("temp-distill", self.f("temp", 2.0)),
@@ -281,37 +285,103 @@ fn load_dataset(a: &Args, tok: &Tokenizer, ctx_len: usize, mask_prompt: bool) ->
     ds
 }
 
+fn load_val_dataset(a: &Args, tok: &Tokenizer, ctx_len: usize, mask_prompt: bool) -> Option<Dataset> {
+    let path = a.get("val-data")?;
+    let p = Path::new(path);
+    let mut ds = if a.has("text") {
+        Dataset::load_text(p, tok, ctx_len)
+    } else {
+        Dataset::load_chat(p, tok, ctx_len)
+    }
+    .unwrap_or_else(|e| die(format!("val-data {}: {}", path, e)));
+    if !mask_prompt {
+        ds.disable_mask();
+    }
+    Some(ds)
+}
+
+fn write_train_log(path: &str, rep: &TrainReport) {
+    let mut s = String::from("step,loss,lr,val_loss\n");
+    let mut vi = 0usize;
+    for (i, loss) in rep.losses.iter().enumerate() {
+        let step = i + 1;
+        let mut vcol = String::new();
+        if vi < rep.val.len() && rep.val[vi].0 == step {
+            vcol = format!("{:.6}", rep.val[vi].1);
+            vi += 1;
+        }
+        s.push_str(&format!("{},{:.6},{:.6e},{}\n", step, loss, rep.lrs[i], vcol));
+    }
+    if let Some(dir) = Path::new(path).parent() {
+        if !dir.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+    }
+    if let Err(e) = std::fs::write(path, s) {
+        die(format!("log {}: {}", path, e));
+    }
+}
+
 fn train_cmd(argv: &[String]) {
     let a = Args::parse(argv);
     let src = CfgSrc::new(&a);
     let tok = load_tok(&a.req("tokenizer"));
     let out = a.get("out").unwrap_or("models/tiny-ru.vpm").to_string();
     let mcfg = src.model(tok.vocab_size());
-    let ds = load_dataset(&a, &tok, mcfg.ctx_len, src.mask_prompt());
-    eprintln!(
-        "data: {} sequences x {} tokens, vocab {}",
-        ds.len(),
-        mcfg.ctx_len,
-        tok.vocab_size()
-    );
     let mut c = Ctx::new();
     let mut rng = Rng::new(src.u("seed", 1337) as u64);
-    let model = Llama::init(&mut c, mcfg.clone(), &mut rng);
+    let model = if let Some(p) = a.get("resume") {
+        let m = Llama::load(&mut c, Path::new(p)).unwrap_or_else(|e| die(format!("resume {}: {}", p, e)));
+        if m.cfg.vocab_size != tok.vocab_size() {
+            die(format!("resume vocab {} != tokenizer vocab {}", m.cfg.vocab_size, tok.vocab_size()));
+        }
+        eprintln!("resumed weights from {}", p);
+        m
+    } else {
+        let m = Llama::init(&mut c, mcfg.clone(), &mut rng);
+        eprintln!(
+            "model: dim={} layers={} heads={}/{} ffn={} ctx={} params={:.2}M",
+            m.cfg.dim,
+            m.cfg.n_layers,
+            m.cfg.n_heads,
+            m.cfg.n_kv_heads,
+            m.cfg.ffn_dim,
+            m.cfg.ctx_len,
+            m.cfg.n_params() as f64 / 1e6
+        );
+        m
+    };
+    let ctx_len = model.cfg.ctx_len;
+    let ds = load_dataset(&a, &tok, ctx_len, src.mask_prompt());
+    let val = load_val_dataset(&a, &tok, ctx_len, src.mask_prompt());
     eprintln!(
-        "model: dim={} layers={} heads={}/{} ffn={} ctx={} params={:.2}M",
-        mcfg.dim,
-        mcfg.n_layers,
-        mcfg.n_heads,
-        mcfg.n_kv_heads,
-        mcfg.ffn_dim,
-        mcfg.ctx_len,
-        mcfg.n_params() as f64 / 1e6
+        "data: {} sequences x {} tokens, vocab {}{}",
+        ds.len(),
+        ctx_len,
+        tok.vocab_size(),
+        match &val {
+            Some(v) => format!(", val {} sequences", v.len()),
+            None => String::new(),
+        }
     );
-    let tcfg = src.train_cfg(mcfg.ctx_len);
-    let losses = train(&model, &mut c, &ds, &tcfg, None);
+    let tcfg = src.train_cfg(ctx_len);
+    // Optimizer state is saved next to the output and picked up automatically
+    // when training resumes from a checkpoint (`--resume model.vpm`).
+    let opt_in_s = a
+        .get("resume")
+        .map(|p| format!("{}.opt", p))
+        .filter(|p| Path::new(p).exists());
+    let opt_in = opt_in_s.as_deref().map(Path::new);
+    let opt_out_s = format!("{}.opt", out);
+    let opt_out = if a.has("no-opt-state") { None } else { Some(Path::new(opt_out_s.as_str())) };
+    let report = train(&model, &mut c, &ds, &tcfg, None, val.as_ref(), opt_in, opt_out);
     model.save(&c, Path::new(&out)).unwrap_or_else(|e| die(format!("save {}: {}", out, e)));
-    let last = losses.last().copied().unwrap_or(f32::NAN);
-    eprintln!("done: final loss {:.4}, saved {}", last, out);
+    if let Some(p) = a.get("log") {
+        write_train_log(p, &report);
+        eprintln!("log: {}", p);
+    }
+    let last = report.losses.last().copied().unwrap_or(f32::NAN);
+    eprintln!("done: final loss {:.4}, {} steps in {:.1}s, saved {}", last, tcfg.steps, report.seconds, out);
 }
 
 fn distill_cmd(argv: &[String]) {
@@ -369,9 +439,14 @@ fn distill_cmd(argv: &[String]) {
     let alpha = if tcfg_train.distill_alpha > 0.0 { tcfg_train.distill_alpha } else { 0.5 };
     eprintln!("distillation: alpha={} temp={}", alpha, tcfg_train.distill_temp);
     let mut teacher = Teacher { model: &tmodel, ctx: &mut tctx, n_params: tn };
-    let losses = train(&model, &mut c, &ds, &tcfg_train, Some(&mut teacher));
+    let val = load_val_dataset(&a, &tok, train_ctx, src.mask_prompt());
+    let report = train(&model, &mut c, &ds, &tcfg_train, Some(&mut teacher), val.as_ref(), None, None);
     model.save(&c, Path::new(&out)).unwrap_or_else(|e| die(format!("save {}: {}", out, e)));
-    let last = losses.last().copied().unwrap_or(f32::NAN);
+    if let Some(p) = a.get("log") {
+        write_train_log(p, &report);
+        eprintln!("log: {}", p);
+    }
+    let last = report.losses.last().copied().unwrap_or(f32::NAN);
     eprintln!("done: final loss {:.4}, saved {}", last, out);
 }
 
