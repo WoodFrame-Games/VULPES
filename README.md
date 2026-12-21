@@ -10,14 +10,14 @@
 |---|---|---|
 | Тензоры + tiled AVX2/FMA GEMM (4×16 и 4×2 микрокернели), пул потоков, data-parallel батч | `vulpes-core` | готово |
 | C + x86-64 ASM ядра (`--features native-kernels`) | `csrc/`, `asm/` | собираются clang'ом, тесты проходят |
-| Reverse-mode autograd (17 операций) | `vulpes-core` | gradcheck: 100 координат, max rel err 0.0083 |
+| Reverse-mode autograd (19 операций) | `vulpes-core` | gradcheck: 100 координат, max rel err 0.0083 |
 | Byte-level BPE: инкрементальный тренер (куча + пары→слова), энкодер с кэшем слов, `encode-file`; байт-в-байт как наивный | `vulpes-tokenizer` | готово |
 | LLAMA-модель, KV-кэш со скользящим окном, flash-attention в обучении (chunk 64) и chunked prefill (chunk 256), чекпоинты `.vpm`, сэмплирование | `vulpes-nn` | готово |
-| GGUF v3 reader/writer: F32, F16, BF16, Q4_0/Q4_1/Q5_0/Q5_1/Q8_0, Q2_K..Q6_K; экспорт F32/F16/Q8_0/Q4_0 | `vulpes-gguf` | готово, де-квант бит-в-бит с эталоном `gguf` |
+| GGUF v3 reader/writer: F32, F16, BF16, Q4_0/Q4_1/Q5_0/Q5_1/Q8_0, Q2_K..Q6_K; экспорт F32/F16/Q8_0/Q4_0; чтение потоково с диска | `vulpes-gguf` | готово, де-квант бит-в-бит с эталоном `gguf` |
 | Датасеты диалогов `U:/A:` и текста, SFT-маска промпта | `vulpes-data` | готово |
 | AdamW (с сохранением состояния), warmup+cosine, CE / masked CE / KL, валидация, CSV-лог, resume | `vulpes-train` | готово |
 | CLI: tokenizer/train/distill/generate/chat/serve/export-gguf/inspect/dump-tensor | `vulpes-cli` | готово |
-| HTTP-сервер OpenAI API: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health` | `vulpes-cli` | готово |
+| HTTP-сервер OpenAI API: `/v1/chat/completions`, `/v1/completions` (+SSE `stream: true`), `/v1/models`, `/health`; поток на соединение | `vulpes-cli` | готово |
 
 ## Первая модель
 
@@ -84,7 +84,7 @@ $body = @{ model = "vulpes"; messages = @(@{ role = "user"; content = "Прив�
 Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8080/v1/chat/completions -ContentType "application/json; charset=utf-8" -Body ([Text.Encoding]::UTF8.GetBytes($body))
 ```
 
-Поддержаны `temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `seed`, `max_tokens`, многоходовые `messages`. Ответы нестримовые (`stream` игнорируется), запросы обрабатываются по одному.
+Поддержаны `temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `seed`, `max_tokens`, многоходовые `messages` и `stream: true` (SSE: чанки `chat.completion.chunk` / `text_completion`, финальный `finish_reason` и `data: [DONE]`). Соединения обслуживаются параллельно, по потоку на запрос; генерация читает модель без блокировок (KV-кэш и RNG — локальные).
 
 Всё сразу: `scripts\pipeline.ps1`.
 
@@ -162,7 +162,7 @@ cargo test -p vulpes-core --release --features native-kernels
 - `vulpes-nn` unit-тест — K после сдвига окна совпадает со свежим префиллом окна
 - `vulpes-core/tests/loss_grad.rs::masked_ce_grad` — masked CE численно, нулевой градиент на маскированных позициях
 - `vulpes-gguf` unit-тест — реальный Q5_K-блок из llama-quantize против эталона
-- `vulpes-cli` unit-тест — разбор/экранирование JSON для сервера; `scripts/test_server.py` — сквозной smoke-тест HTTP API
+- `vulpes-cli` unit-тесты — разбор/экранирование JSON, инкрементальный UTF-8 декодер для SSE; `scripts/test_server.py` — сквозной smoke-тест HTTP API: non-stream, streaming (совпадает с non-stream при том же seed), 8 параллельных запросов, 400 на битый JSON
 
 ## Совместимость с LLAMA / GGUF
 
@@ -183,7 +183,8 @@ cargo test -p vulpes-core --release --features native-kernels
 - Кэш RoPE-таблиц растёт геометрически до максимально использованной позиции; для очень длинных контекстов (32K+) таблица занимает ~16 МБ на `(base, head_dim)`
 - K-кванты (Q2_K..Q6_K) поддержаны только на чтение; экспорт — F32/F16/Q8_0/Q4_0; `gemm_tn` в native-режиме однопоточный
 - Resume в `train` продолжает LR-расписание с нуля (warmup и steps — параметры нового запуска), состояние AdamW (m, v, шаг) сохраняется в `<out>.opt` и подхватывается автоматически
-- HTTP-сервер однопоточный, без стриминга (SSE) и без системного промпта (нет системного токена в словаре)
+- GGUF-файл читается потоково (`File` + `seek` на тензор), целиком в память не грузится; пик RAM при загрузке учителя ≈ f32-веса (раньше ≈ 3×: файл + f32 + клон)
+- HTTP-сервер: поток на соединение без ограничения их числа, без системного токена в словаре; при одновременных запросах пул GEMM отдаёт воркеры одному вызывающему, остальные считают чанки инлайн (корректно, но без внутреннего параллелизма)
 - Учитель и ученик должны использовать одинаковый токенизатор
 - Модель `tiny-ru` — демо пайплайна, не ассистент
 

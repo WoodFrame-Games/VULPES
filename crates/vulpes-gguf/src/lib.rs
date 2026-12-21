@@ -8,8 +8,8 @@
 //! K-quants are rejected with an explicit error.
 
 use std::collections::HashMap;
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use vulpes_nn::LlamaConfig;
@@ -155,22 +155,22 @@ impl Gguf {
 // reader
 // ---------------------------------------------------------------------------
 
-struct Cur<'a> {
-    b: &'a [u8],
-    p: usize,
+/// Streaming GGUF cursor over a file: the file is never loaded whole, so a 2 GB
+/// quantized teacher needs no extra 2 GB buffer before dequantization.
+struct Cur {
+    f: File,
+    pos: u64,
 }
 
-impl<'a> Cur<'a> {
-    fn new(b: &'a [u8]) -> Self {
-        Self { b, p: 0 }
+impl Cur {
+    fn new(f: File) -> Self {
+        Self { f, pos: 0 }
     }
-    fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
-        if self.p + n > self.b.len() {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "gguf: truncated"));
-        }
-        let s = &self.b[self.p..self.p + n];
-        self.p += n;
-        Ok(s)
+    fn take(&mut self, n: usize) -> io::Result<Vec<u8>> {
+        let mut v = vec![0u8; n];
+        self.f.read_exact(&mut v)?;
+        self.pos += n as u64;
+        Ok(v)
     }
     fn u8(&mut self) -> io::Result<u8> {
         Ok(self.take(1)?[0])
@@ -208,7 +208,7 @@ impl<'a> Cur<'a> {
     fn string(&mut self) -> io::Result<String> {
         let n = self.u64()? as usize;
         let b = self.take(n)?;
-        Ok(String::from_utf8_lossy(b).into_owned())
+        Ok(String::from_utf8_lossy(&b).into_owned())
     }
 }
 
@@ -271,9 +271,32 @@ fn read_value(c: &mut Cur, ty: u32) -> io::Result<MetaValue> {
     })
 }
 
+/// Packed byte size of `numel` values of ggml type `ty`.
+fn packed_size(numel: usize, ty: u32) -> io::Result<usize> {
+    Ok(match ty {
+        0 => numel * 4,
+        1 | 30 => numel * 2,
+        2 => numel / 32 * 18,
+        3 => numel / 32 * 20,
+        6 => numel / 32 * 22,
+        7 => numel / 32 * 24,
+        8 => numel / 32 * 34,
+        10 => numel / 256 * 84,
+        11 => numel / 256 * 110,
+        12 => numel / 256 * 144,
+        13 => numel / 256 * 176,
+        14 => numel / 256 * 210,
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("gguf: tensor type {} not supported", other),
+            ))
+        }
+    })
+}
+
 pub fn read_gguf(path: &Path) -> io::Result<Gguf> {
-    let buf = fs::read(path)?;
-    let mut c = Cur::new(&buf);
+    let mut c = Cur::new(File::open(path)?);
     if c.u32()? != GGUF_MAGIC {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "not a GGUF file"));
     }
@@ -291,8 +314,8 @@ pub fn read_gguf(path: &Path) -> io::Result<Gguf> {
         meta.insert(key, val);
     }
     let alignment = match meta.get("general.alignment") {
-        Some(MetaValue::U32(v)) => *v as usize,
-        _ => ALIGNMENT,
+        Some(MetaValue::U32(v)) => *v as u64,
+        _ => ALIGNMENT as u64,
     };
     struct Info {
         name: String,
@@ -312,12 +335,16 @@ pub fn read_gguf(path: &Path) -> io::Result<Gguf> {
         let offset = c.u64()?;
         infos.push(Info { name, dims, ty, offset });
     }
-    let data_start = (c.p + alignment - 1) / alignment * alignment;
+    let data_start = (c.pos + alignment - 1) / alignment * alignment;
     let mut tensors = Vec::with_capacity(n_tensors);
     for info in infos {
         let numel: usize = info.dims.iter().product();
-        let base = data_start + info.offset as usize;
-        let data = dequant(&buf, base, numel, info.ty)?;
+        let nbytes = packed_size(numel, info.ty)?;
+        // Read only this tensor's packed bytes, then dequantize into f32.
+        c.f.seek(SeekFrom::Start(data_start + info.offset))?;
+        let mut raw = vec![0u8; nbytes];
+        c.f.read_exact(&mut raw)?;
+        let data = dequant(&raw, 0, numel, info.ty)?;
         tensors.push(GgufTensor { name: info.name, dims: info.dims, ty: info.ty, data });
     }
     Ok(Gguf { meta, tensors })

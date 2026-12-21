@@ -10,6 +10,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+#[derive(Clone)]
 pub struct Tokenizer {
     pub tokens: Vec<Vec<u8>>,
     pub merges: Vec<(u32, u32)>,

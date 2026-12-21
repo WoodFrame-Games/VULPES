@@ -439,10 +439,8 @@ fn distill_cmd(argv: &[String]) {
     }
     let mut tctx = Ctx::new();
     // Move tensors out of the parsed GGUF instead of cloning them.
-    let tmap = g.into_tensor_map();
-    let tmodel = Llama::from_tensor_map(&mut tctx, tcfg.clone(), &tmap)
+    let tmodel = Llama::from_tensor_map_owned(&mut tctx, tcfg.clone(), g.into_tensor_map())
         .unwrap_or_else(|e| die(format!("teacher load: {}", e)));
-    drop(tmap);
     let tn = tctx.len();
     eprintln!(
         "teacher: dim={} layers={} heads={}/{} vocab={}",
@@ -505,11 +503,8 @@ impl Runner {
         let model = if is_gguf {
             let g = read_gguf(p).unwrap_or_else(|e| die(format!("{}: {}", model_path, e)));
             let cfg = g.config().unwrap_or_else(|e| die(format!("{}: {}", model_path, e)));
-            let map = g.into_tensor_map();
-            let m = Llama::from_tensor_map(&mut ctx, cfg, &map)
-                .unwrap_or_else(|e| die(format!("{}: {}", model_path, e)));
-            drop(map);
-            m
+            Llama::from_tensor_map_owned(&mut ctx, cfg, g.into_tensor_map())
+                .unwrap_or_else(|e| die(format!("{}: {}", model_path, e)))
         } else {
             Llama::load(&mut ctx, p).unwrap_or_else(|e| die(format!("{}: {}", model_path, e)))
         };

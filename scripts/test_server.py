@@ -63,11 +63,61 @@ def main() -> int:
 
     k = post(
         "/v1/completions",
-        {"model": "vulpes", "prompt": "Что такое VULPES?", "max_tokens": 24, "temperature": 0.0},
+        {
+            "model": "vulpes",
+            "prompt": "<|user|>Привет!<|assistant|>",
+            "max_tokens": 24,
+            "temperature": 0.2,
+            "top_k": 10,
+        },
     )
     assert k["object"] == "text_completion"
     t = k["choices"][0]["text"]
+    assert len(t) > 0
     print("completion len:", len(t), "ascii head:", json.dumps(t[:12], ensure_ascii=True))
+
+    # Streaming (SSE): same seed/params must reproduce the non-streaming text.
+    data = json.dumps(
+        {
+            "model": "vulpes",
+            "messages": [{"role": "user", "content": "Привет!"}],
+            "max_tokens": 40,
+            "temperature": 0.2,
+            "top_k": 10,
+            "seed": 42,
+            "stream": True,
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    req = urllib.request.Request(BASE + "/v1/chat/completions", data=data, headers={"Content-Type": "application/json"})
+    events = []
+    with urllib.request.urlopen(req, timeout=60) as r:
+        assert "text/event-stream" in r.headers.get("Content-Type", ""), r.headers.get("Content-Type")
+        for raw in r:
+            line = raw.decode("utf-8").strip()
+            if line.startswith("data: "):
+                events.append(line[6:])
+    assert events and events[-1] == "[DONE]", events[-3:]
+    chunks = [json.loads(e) for e in events[:-1]]
+    assert chunks[0]["choices"][0]["delta"].get("role") == "assistant"
+    streamed = "".join(ch["choices"][0]["delta"].get("content", "") for ch in chunks)
+    finish = chunks[-1]["choices"][0]["finish_reason"]
+    print("stream pieces:", len(chunks) - 1, "finish:", finish, "matches non-stream:", streamed == c)
+    assert streamed == c, (streamed, c)
+
+    # Concurrent requests (each connection is its own thread).
+    from concurrent.futures import ThreadPoolExecutor
+
+    def ask(i):
+        return post(
+            "/v1/chat/completions",
+            {"model": "vulpes", "messages": [{"role": "user", "content": "Привет!"}], "max_tokens": 24, "temperature": 0.2, "top_k": 10, "seed": 42},
+        )["choices"][0]["message"]["content"]
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        results = list(ex.map(ask, range(8)))
+    assert all(r == results[0] for r in results), results
+    print("concurrent requests: 8/8 OK")
 
     # Invalid JSON must produce a 400 with an error object.
     try:

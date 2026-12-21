@@ -1,8 +1,11 @@
 //! OpenAI-compatible HTTP server on std::net: /health, /v1/models,
-//! /v1/chat/completions, /v1/completions. Single-threaded, one request at a time.
+//! /v1/chat/completions, /v1/completions. Supports server-sent events (stream=true).
+//! Each connection is served on its own thread; generation is read-only over the
+//! shared model (KV-cache and RNG are per request).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use vulpes_core::Rng;
@@ -43,6 +46,13 @@ impl Json {
     fn as_f64(&self) -> Option<f64> {
         match self {
             Json::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            Json::Bool(b) => Some(*b),
             _ => None,
         }
     }
@@ -288,14 +298,57 @@ fn messages_to_prompt(tok: &Tokenizer, msgs: &[Json]) -> Vec<u32> {
     prompt
 }
 
-/// Prefill + KV-cache decode with sliding window. Returns (generated ids, finish reason).
+/// Incremental UTF-8 detokenizer: emits only complete code points.
+struct PieceStream<'a> {
+    tok: &'a Tokenizer,
+    bytes: Vec<u8>,
+    printed: usize,
+}
+
+impl<'a> PieceStream<'a> {
+    fn new(tok: &'a Tokenizer) -> Self {
+        Self { tok, bytes: Vec::new(), printed: 0 }
+    }
+
+    fn push(&mut self, id: u32) -> String {
+        if let Some(t) = self.tok.tokens.get(id as usize) {
+            self.bytes.extend_from_slice(t);
+        }
+        if self.printed >= self.bytes.len() {
+            return String::new();
+        }
+        match std::str::from_utf8(&self.bytes[self.printed..]) {
+            Ok(s) => {
+                let out = s.to_string();
+                self.printed = self.bytes.len();
+                out
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                if valid > 0 {
+                    let out = std::str::from_utf8(&self.bytes[self.printed..self.printed + valid])
+                        .unwrap_or("")
+                        .to_string();
+                    self.printed += valid;
+                    out
+                } else {
+                    String::new()
+                }
+            }
+        }
+    }
+}
+
+/// Prefill + KV-cache decode with sliding window. Calls `on_token` for every
+/// generated token (before the model consumes it). Returns (ids, finish_reason).
 fn complete(
-    r: &mut Runner,
+    r: &Runner,
     tok: &Tokenizer,
     prompt_ids: &[u32],
     max_new: usize,
     opts: &SampleOpts,
     rng: &mut Rng,
+    on_token: &mut dyn FnMut(u32),
 ) -> (Vec<u32>, &'static str) {
     let ctx_len = r.model.cfg.ctx_len;
     let v = r.model.cfg.vocab_size;
@@ -322,6 +375,7 @@ fn complete(
             break;
         }
         generated.push(next);
+        on_token(next);
         if cache.len + 1 > ctx_len {
             let drop = (ctx_len / 2).max(1).min(cache.len);
             cache.shift(drop, r.model.cfg.rope_base);
@@ -350,6 +404,20 @@ fn respond(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = stream.flush();
 }
 
+fn respond_sse_headers(stream: &mut TcpStream) {
+    let _ = stream.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+    );
+    let _ = stream.flush();
+}
+
+fn sse_data(stream: &mut TcpStream, data: &str) {
+    let _ = stream.write_all(b"data: ");
+    let _ = stream.write_all(data.as_bytes());
+    let _ = stream.write_all(b"\n\n");
+    let _ = stream.flush();
+}
+
 fn error_json(msg: &str) -> String {
     format!("{{\"error\":{{\"message\":\"{}\",\"type\":\"invalid_request_error\"}}}}", json_escape(msg))
 }
@@ -359,6 +427,7 @@ struct Params {
     opts: SampleOpts,
     seed: u64,
     model: String,
+    stream: bool,
 }
 
 fn parse_params(body: &Json) -> Params {
@@ -385,10 +454,11 @@ fn parse_params(body: &Json) -> Params {
         .clamp(0.0, 4096.0) as usize;
     let seed = num("seed").map(|v| v as u64).unwrap_or_else(now_nanos);
     let model = body.get("model").and_then(|x| x.as_str()).unwrap_or("vulpes").to_string();
-    Params { max_tokens, opts, seed, model }
+    let stream = body.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
+    Params { max_tokens, opts, seed, model, stream }
 }
 
-fn handle(mut stream: TcpStream, r: &mut Runner, tok: &Tokenizer) {
+fn handle(mut stream: TcpStream, r: &Runner, tok: &Tokenizer) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let mut reader = match stream.try_clone() {
         Ok(s) => BufReader::new(s),
@@ -456,8 +526,9 @@ fn handle(mut stream: TcpStream, r: &mut Runner, tok: &Tokenizer) {
                     return;
                 }
             };
+            let is_chat = path == "/v1/chat/completions";
             let p = parse_params(&json);
-            let prompt_ids = if path == "/v1/chat/completions" {
+            let prompt_ids = if is_chat {
                 let msgs = match json.get("messages").and_then(|m| m.as_arr()) {
                     Some(m) => m,
                     None => {
@@ -471,13 +542,77 @@ fn handle(mut stream: TcpStream, r: &mut Runner, tok: &Tokenizer) {
                 tok.encode(prompt)
             };
             let mut rng = Rng::new(p.seed);
-            let (gen, finish) = complete(r, tok, &prompt_ids, p.max_tokens, &p.opts, &mut rng);
-            let text = tok.decode_visible(&gen);
             let created = now_nanos() / 1_000_000_000;
             let id = now_nanos() & 0xffff_ffff_ffff;
             let pt = prompt_ids.len().min(r.model.cfg.ctx_len);
+
+            if p.stream {
+                respond_sse_headers(&mut stream);
+                if is_chat {
+                    sse_data(
+                        &mut stream,
+                        &format!(
+                            "{{\"id\":\"chatcmpl-{:x}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\"}},\"finish_reason\":null}}]}}",
+                            id, created, json_escape(&p.model)
+                        ),
+                    );
+                }
+                let mut pieces = PieceStream::new(tok);
+                let mut emitted = 0usize;
+                let mut on_token = |next: u32| {
+                    let piece = pieces.push(next);
+                    if piece.is_empty() {
+                        return;
+                    }
+                    emitted += 1;
+                    if is_chat {
+                        sse_data(
+                            &mut stream,
+                            &format!(
+                                "{{\"id\":\"chatcmpl-{:x}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}",
+                                id, created, json_escape(&p.model), json_escape(&piece)
+                            ),
+                        );
+                    } else {
+                        sse_data(
+                            &mut stream,
+                            &format!(
+                                "{{\"id\":\"cmpl-{:x}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"text\":\"{}\",\"index\":0,\"finish_reason\":null}}]}}",
+                                id, created, json_escape(&p.model), json_escape(&piece)
+                            ),
+                        );
+                    }
+                };
+                let (_gen, finish) = complete(r, tok, &prompt_ids, p.max_tokens, &p.opts, &mut rng, &mut on_token);
+                if is_chat {
+                    sse_data(
+                        &mut stream,
+                        &format!(
+                            "{{\"id\":\"chatcmpl-{:x}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
+                            id, created, json_escape(&p.model), finish, pt, emitted, pt + emitted
+                        ),
+                    );
+                } else {
+                    sse_data(
+                        &mut stream,
+                        &format!(
+                            "{{\"id\":\"cmpl-{:x}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"text\":\"\",\"index\":0,\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
+                            id, created, json_escape(&p.model), finish, pt, emitted, pt + emitted
+                        ),
+                    );
+                }
+                sse_data(&mut stream, "[DONE]");
+                return;
+            }
+
+            let mut pieces = PieceStream::new(tok);
+            let mut text = String::new();
+            let mut on_token = |next: u32| {
+                text.push_str(&pieces.push(next));
+            };
+            let (gen, finish) = complete(r, tok, &prompt_ids, p.max_tokens, &p.opts, &mut rng, &mut on_token);
             let ct = gen.len();
-            let resp = if path == "/v1/chat/completions" {
+            let resp = if is_chat {
                 format!(
                     "{{\"id\":\"chatcmpl-{:x}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
                     id,
@@ -509,9 +644,10 @@ fn handle(mut stream: TcpStream, r: &mut Runner, tok: &Tokenizer) {
 }
 
 pub fn run(model_path: &str, tok: &Tokenizer, host: &str, port: u16) {
-    let mut r = Runner::load(model_path);
+    let r = Arc::new(Runner::load(model_path));
+    let tok = Arc::new(tok.clone());
     eprintln!(
-        "VULPES server on http://{}:{}  model params={:.2}M ctx={} vocab={} threads={}",
+        "VULPES server on http://{}:{}  model params={:.2}M ctx={} vocab={} threads={} (connections: one thread each)",
         host,
         port,
         r.model.cfg.n_params() as f64 / 1e6,
@@ -522,7 +658,11 @@ pub fn run(model_path: &str, tok: &Tokenizer, host: &str, port: u16) {
     let listener = TcpListener::bind((host, port)).unwrap_or_else(|e| crate::die(format!("bind {}:{}: {}", host, port, e)));
     for conn in listener.incoming() {
         match conn {
-            Ok(stream) => handle(stream, &mut r, tok),
+            Ok(stream) => {
+                let r = Arc::clone(&r);
+                let t = Arc::clone(&tok);
+                std::thread::spawn(move || handle(stream, &r, &t));
+            }
             Err(e) => eprintln!("accept error: {}", e),
         }
     }
@@ -540,9 +680,22 @@ mod tests {
         let msgs = j.get("messages").and_then(|x| x.as_arr()).unwrap();
         assert_eq!(msgs[0].get("content").and_then(|x| x.as_str()), Some("Привет, \"мир\"!\n"));
         assert_eq!(j.get("max_tokens").and_then(|x| x.as_f64()), Some(32.0));
+        assert_eq!(j.get("stream").and_then(|x| x.as_bool()), Some(false));
         assert_eq!(json_escape("a\"b\\c\n"), "a\\\"b\\\\c\\n");
         assert!(parse_json("{bad}").is_err());
         let u = parse_json(r#"{"s":"\u041f\u0440\u0438\u0432\u0435\u0442"}"#).unwrap();
         assert_eq!(u.get("s").and_then(|x| x.as_str()), Some("Привет"));
+    }
+
+    #[test]
+    fn piece_stream_handles_split_utf8() {
+        let tok = Tokenizer::new_byte_level();
+        let mut ps = PieceStream::new(&tok);
+        // "Привет" bytes split into single-byte tokens: only complete chars are emitted.
+        let mut out = String::new();
+        for b in "Привет".as_bytes() {
+            out.push_str(&ps.push(*b as u32));
+        }
+        assert_eq!(out, "Привет");
     }
 }

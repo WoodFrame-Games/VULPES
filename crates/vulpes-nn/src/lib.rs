@@ -346,6 +346,54 @@ impl Llama {
         };
         Ok(Self { cfg, w: LlamaWeights { tok_emb, layers, norm, out } })
     }
+
+    /// Same as `from_tensor_map` but moves tensor data out of the map (no clones):
+    /// halves peak RAM when loading a GGUF teacher or model.
+    pub fn from_tensor_map_owned(
+        ctx: &mut Ctx,
+        cfg: LlamaConfig,
+        mut map: HashMap<String, (Vec<usize>, Vec<f32>)>,
+    ) -> io::Result<Self> {
+        let mut get = |name: &str, want: &[usize]| -> io::Result<Tensor> {
+            let (shape, data) = map.remove(name).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("missing tensor {}", name))
+            })?;
+            if shape != want {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("tensor {} shape {:?}, expected {:?}", name, shape, want),
+                ));
+            }
+            Ok(Tensor::from_vec(&shape, data))
+        };
+        let d = cfg.dim;
+        let hd = cfg.head_dim();
+        let kv = cfg.n_kv_heads * hd;
+        let f = cfg.ffn_dim;
+        let tok_emb = ctx.param(get("token_embd.weight", &[cfg.vocab_size, d])?);
+        let mut layers = Vec::with_capacity(cfg.n_layers);
+        for i in 0..cfg.n_layers {
+            let p = |n: &str| format!("blk.{}.{}", i, n);
+            layers.push(LayerWeights {
+                attn_norm: ctx.param(get(&p("attn_norm.weight"), &[d])?),
+                wq: ctx.param(get(&p("attn_q.weight"), &[d, d])?),
+                wk: ctx.param(get(&p("attn_k.weight"), &[kv, d])?),
+                wv: ctx.param(get(&p("attn_v.weight"), &[kv, d])?),
+                wo: ctx.param(get(&p("attn_output.weight"), &[d, d])?),
+                ffn_norm: ctx.param(get(&p("ffn_norm.weight"), &[d])?),
+                wg: ctx.param(get(&p("ffn_gate.weight"), &[f, d])?),
+                wu: ctx.param(get(&p("ffn_up.weight"), &[f, d])?),
+                wd: ctx.param(get(&p("ffn_down.weight"), &[d, f])?),
+            });
+        }
+        let norm = ctx.param(get("output_norm.weight", &[d])?);
+        let out = if cfg.tie_embeddings {
+            tok_emb
+        } else {
+            ctx.param(get("output.weight", &[cfg.vocab_size, d])?)
+        };
+        Ok(Self { cfg, w: LlamaWeights { tok_emb, layers, norm, out } })
+    }
 }
 
 /// Sampling options: temperature, top-k, nucleus (top-p), min-p, repetition penalty.

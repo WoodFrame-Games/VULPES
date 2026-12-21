@@ -46,6 +46,9 @@ struct Shared {
 pub struct Pool {
     shared: Arc<Shared>,
     size: usize,
+    /// Only one caller may drive the workers at a time (the job slot is shared).
+    /// Concurrent callers fall back to running all chunks on their own thread.
+    dispatch: Mutex<()>,
     _workers: Vec<JoinHandle<()>>,
 }
 
@@ -89,7 +92,7 @@ impl Pool {
             let sh = Arc::clone(&shared);
             workers.push(std::thread::spawn(move || worker(w, sh)));
         }
-        Self { shared, size: threads, _workers: workers }
+        Self { shared, size: threads, dispatch: Mutex::new(()), _workers: workers }
     }
 
     pub fn size(&self) -> usize {
@@ -97,12 +100,22 @@ impl Pool {
     }
 
     /// Runs `f(tid)` for tid in 0..nt on the calling thread plus workers.
+    /// If another caller is already using the workers, runs every chunk inline.
     pub fn run<F: Fn(usize) + Sync>(&self, nt: usize, f: &F) {
         let nt = nt.min(self.size).max(1);
         if nt == 1 {
             f(0);
             return;
         }
+        let _dispatch = match self.dispatch.try_lock() {
+            Ok(g) => g,
+            Err(_) => {
+                for tid in 0..nt {
+                    f(tid);
+                }
+                return;
+            }
+        };
         {
             let mut st = self.shared.state.lock().unwrap();
             let ptr: *const TaskFn = f as *const F as *const TaskFn;
