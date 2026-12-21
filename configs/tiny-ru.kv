@@ -24,6 +24,9 @@ clip = 1.0
 log-every = 25
 seed = 1337
 
+# SFT: loss only on assistant answers, user prompt tokens are masked out (0 = off).
+mask-prompt = 1
+
 # Distillation (used by: vulpes distill --config configs/tiny-ru.kv)
 alpha = 0.5
 temp-distill = 2.0

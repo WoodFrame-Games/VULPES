@@ -133,10 +133,15 @@ pub fn train(
         let mut step_loss = 0.0f32;
         let mut tok_count = 0usize;
 
-        for (input, target) in &batch {
+        for (input, target, mask) in &batch {
             ctx.truncate(n_params);
             let logits = model.forward(ctx, input);
-            let ce = ctx.cross_entropy(logits, target);
+            // Prompt positions (user turn) are ignored when the dataset carries a mask.
+            let ce = if mask.iter().any(|&m| m == 0) {
+                ctx.cross_entropy_masked(logits, target, mask)
+            } else {
+                ctx.cross_entropy(logits, target)
+            };
             let loss = if let Some(t) = teacher.as_deref_mut() {
                 if cfg.distill_alpha > 0.0 {
                     let tlog = t.logits(input);

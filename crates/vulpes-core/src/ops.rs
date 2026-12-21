@@ -294,6 +294,25 @@ pub fn cross_entropy(logits: &Tensor, targets: &[u32]) -> (Tensor, Tensor) {
     (Tensor::scalar(loss / t as f32), probs)
 }
 
+/// Masked mean cross-entropy: positions with mask[i] == 0 contribute nothing.
+/// Returns (loss [1], softmax probs [T, V]).
+pub fn cross_entropy_masked(logits: &Tensor, targets: &[u32], mask: &[u8]) -> (Tensor, Tensor) {
+    assert_eq!(logits.ndim(), 2);
+    let (t, v) = (logits.shape[0], logits.shape[1]);
+    assert_eq!(targets.len(), t);
+    assert_eq!(mask.len(), t);
+    let probs = softmax(logits);
+    let mut loss = 0.0f32;
+    let mut count = 0.0f32;
+    for i in 0..t {
+        if mask[i] != 0 {
+            loss -= probs.data[i * v + targets[i] as usize].max(1e-12).ln();
+            count += 1.0;
+        }
+    }
+    (Tensor::scalar(loss / count.max(1.0)), probs)
+}
+
 /// Temperature-scaled KL(teacher || student), mean over tokens, multiplied by T^2.
 pub fn kl_div(student: &Tensor, teacher: &Tensor, temp: f32) -> Tensor {
     assert_eq!(student.shape, teacher.shape);

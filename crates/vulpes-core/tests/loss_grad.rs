@@ -70,3 +70,40 @@ fn kl_grad_only() {
 fn mixed_grad() {
     check_loss(0.6, 2.0);
 }
+
+#[test]
+fn masked_ce_grad() {
+    let t = 4usize;
+    let v = 5usize;
+    let logits_v: Vec<f32> = (0..t * v).map(|i| ((i * 29 % 17) as f32 - 8.0) * 0.25).collect();
+    let targets: Vec<u32> = vec![0, 3, 4, 1];
+    let mask: Vec<u8> = vec![0, 1, 0, 1];
+    let scale = 0.4f32;
+
+    let f = |lv: &[f32]| -> f32 {
+        let logits = Tensor::from_vec(&[t, v], lv.to_vec());
+        let (loss, _) = ops::cross_entropy_masked(&logits, &targets, &mask);
+        loss.data[0] * scale
+    };
+    let mut ctx = Ctx::new();
+    let logits = ctx.param(Tensor::from_vec(&[t, v], logits_v.clone()));
+    let ce = ctx.cross_entropy_masked(logits, &targets, &mask);
+    let loss = ctx.mul_scalar(ce, scale);
+    ctx.backward(loss);
+    let an = ctx.grad(logits).unwrap().data.clone();
+
+    let eps = 1e-3f32;
+    for i in 0..t * v {
+        let mut lp = logits_v.clone();
+        lp[i] += eps;
+        let mut lm = logits_v.clone();
+        lm[i] -= eps;
+        let num = (f(&lp) - f(&lm)) / (2.0 * eps);
+        let rel = (num - an[i]).abs() / num.abs().max(an[i].abs()).max(1e-3);
+        assert!(rel < 2e-2, "idx {}: num {} an {} rel {}", i, num, an[i], rel);
+        // Masked rows must have exactly zero gradient.
+        if mask[i / v] == 0 {
+            assert_eq!(an[i], 0.0, "masked position {} leaked gradient {}", i, an[i]);
+        }
+    }
+}

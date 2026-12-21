@@ -76,3 +76,44 @@ fn cached_matches_full_forward() {
     let d = max_diff(&again.data, &full);
     assert!(d < 2e-4, "reset mismatch {}", d);
 }
+
+#[test]
+fn shift_rebases_window() {
+    // One layer makes the shifted cache exactly equal to a fresh forward over the window.
+    // With more layers, deeper layers keep hidden states computed with the dropped context.
+    let cfg = LlamaConfig {
+        vocab_size: 64,
+        dim: 32,
+        n_layers: 1,
+        n_heads: 4,
+        n_kv_heads: 2,
+        ffn_dim: 64,
+        ctx_len: 32,
+        rope_base: 10_000.0,
+        rms_eps: 1e-5,
+        tie_embeddings: false,
+    };
+    let mut ctx = Ctx::new();
+    let mut rng = Rng::new(33);
+    let model = Llama::init(&mut ctx, cfg.clone(), &mut rng);
+    let t = 12usize;
+    let tokens: Vec<u32> = (0..t).map(|_| rng.usize_below(cfg.vocab_size) as u32).collect();
+
+    for drop in [1usize, 4, 7] {
+        // Reference: plain forward over the window tokens[drop..drop+5] with positions 0..5.
+        let window = &tokens[drop..drop + 5];
+        let logits = model.forward(&mut ctx, window);
+        let full = ctx.data(logits).data.clone();
+        let v = cfg.vocab_size;
+
+        // Cached: prefill tokens[..drop+4], shift by `drop`, then feed tokens[drop+4..drop+5].
+        let mut cache = KvCache::new(&cfg);
+        model.forward_cached(&ctx, &mut cache, &tokens[..drop + 4], 0);
+        cache.shift(drop, cfg.rope_base);
+        assert_eq!(cache.len, 4);
+        let out = model.forward_cached(&ctx, &mut cache, &tokens[drop + 4..drop + 5], 4);
+        let row_last = &full[4 * v..5 * v];
+        let d = max_diff(&out.data, row_last);
+        assert!(d < 2e-4, "shift({}) mismatch {}", drop, d);
+    }
+}

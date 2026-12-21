@@ -468,12 +468,55 @@ impl KvCache {
         self.len = 0;
     }
 
+    /// Sliding window: drop the oldest `drop` positions and rebase the rest to 0..len-drop.
+    /// Cached K vectors carry RoPE for their old positions, so each is rotated by -drop
+    /// (RoPE angles add), which makes the cache identical to a fresh forward over the tail.
+    pub fn shift(&mut self, drop: usize, rope_base: f32) {
+        assert!(drop > 0 && drop <= self.len, "shift: drop {} outside 1..={}", drop, self.len);
+        let keep = self.len - drop;
+        let hd = self.head_dim;
+        let max_len = self.max_len;
+        for li in 0..self.n_layers {
+            let k = &mut self.k[li];
+            let v = &mut self.v[li];
+            for hi in 0..self.n_kv_heads {
+                let base = hi * max_len * hd;
+                if keep == 0 {
+                    continue;
+                }
+                let src = base + drop * hd;
+                let dst = base;
+                k.copy_within(src..src + keep * hd, dst);
+                v.copy_within(src..src + keep * hd, dst);
+                for j in 0..keep {
+                    let off = base + j * hd;
+                    rope_rotate_in_place(&mut k[off..off + hd], rope_base, -(drop as f32));
+                }
+            }
+        }
+        self.len = keep;
+    }
+
     /// Initialize cache geometry from a loaded model's config (used after load).
     pub fn matches(&self, cfg: &LlamaConfig) -> bool {
         self.n_layers == cfg.n_layers
             && self.n_kv_heads == cfg.n_kv_heads
             && self.head_dim == cfg.head_dim()
             && self.max_len == cfg.ctx_len
+    }
+}
+
+/// In-place half-split RoPE rotation by `delta` positions (same layout as `ops::rope`).
+fn rope_rotate_in_place(x: &mut [f32], base: f32, delta: f32) {
+    let d = x.len();
+    let half = d / 2;
+    for i in 0..half {
+        let theta = base.powf(-2.0 * i as f32 / d as f32) * delta;
+        let (s, c) = theta.sin_cos();
+        let x0 = x[i];
+        let x1 = x[i + half];
+        x[i] = x0 * c - x1 * s;
+        x[i + half] = x1 * c + x0 * s;
     }
 }
 
@@ -601,4 +644,48 @@ fn put_str(buf: &mut Vec<u8>, s: &str) {
 pub fn write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut f = fs::File::create(path)?;
     f.write_all(bytes)
+}
+
+#[cfg(test)]
+mod shift_tests {
+    use super::*;
+
+    #[test]
+    fn shift_k_equals_fresh_prefill() {
+        // One layer: after shifting, the cache is an exact fresh forward over the window.
+        let cfg = LlamaConfig {
+            vocab_size: 48,
+            dim: 32,
+            n_layers: 1,
+            n_heads: 4,
+            n_kv_heads: 2,
+            ffn_dim: 64,
+            ctx_len: 32,
+            rope_base: 10_000.0,
+            rms_eps: 1e-5,
+            tie_embeddings: false,
+        };
+        let mut ctx = Ctx::new();
+        let mut rng = Rng::new(11);
+        let model = Llama::init(&mut ctx, cfg.clone(), &mut rng);
+        let tokens: Vec<u32> = (0..10).map(|_| rng.usize_below(cfg.vocab_size) as u32).collect();
+        let hd = cfg.head_dim();
+
+        for drop in [1usize, 3, 5] {
+            let mut c1 = KvCache::new(&cfg);
+            model.forward_cached(&ctx, &mut c1, &tokens[..drop + 4], 0);
+            c1.shift(drop, cfg.rope_base);
+            let mut c2 = KvCache::new(&cfg);
+            model.forward_cached(&ctx, &mut c2, &tokens[drop..drop + 4], 0);
+            for l in 0..cfg.n_layers {
+                for h in 0..cfg.n_kv_heads {
+                    let a = &c1.k[l][h * c1.max_len * hd..h * c1.max_len * hd + 4 * hd];
+                    let b = &c2.k[l][h * c2.max_len * hd..h * c2.max_len * hd + 4 * hd];
+                    let d = a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+                    eprintln!("drop {} l{} h{} k maxdiff {:.6}  a0 {:.5} b0 {:.5}", drop, l, h, d, a[0], b[0]);
+                    assert!(d < 1e-4, "drop {} layer {} head {}: k maxdiff {}", drop, l, h, d);
+                }
+            }
+        }
+    }
 }

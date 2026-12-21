@@ -12,11 +12,12 @@
 | C + x86-64 ASM ядра (`--features native-kernels`) | `csrc/`, `asm/` | собираются clang'ом, тесты проходят |
 | Reverse-mode autograd (17 операций) | `vulpes-core` | gradcheck: 100 координат, max rel err 0.0083 |
 | Byte-level BPE (обучение, encode/decode, specials) | `vulpes-tokenizer` | готово |
-| LLAMA-модель, KV-кэш, чекпоинты `.vpm`, сэмплирование (top-k/top-p/min-p/penalty) | `vulpes-nn` | готово |
-| GGUF v3 reader/writer: F32, F16, BF16, Q4_0/Q4_1/Q5_0/Q5_1/Q8_0, Q2_K..Q6_K | `vulpes-gguf` | готово, де-квант бит-в-бит с эталоном `gguf` |
-| Датасеты диалогов `U:/A:` и текста | `vulpes-data` | готово |
-| AdamW, warmup+cosine, CE и KL-дистилляция | `vulpes-train` | готово |
-| CLI: tokenizer/train/distill/generate/chat/export-gguf/inspect/dump-tensor | `vulpes-cli` | готово |
+| LLAMA-модель, KV-кэш со скользящим окном, чекпоинты `.vpm`, сэмплирование (top-k/top-p/min-p/penalty) | `vulpes-nn` | готово |
+| GGUF v3 reader/writer: F32, F16, BF16, Q4_0/Q4_1/Q5_0/Q5_1/Q8_0, Q2_K..Q6_K; экспорт F32/F16/Q8_0/Q4_0 | `vulpes-gguf` | готово, де-квант бит-в-бит с эталоном `gguf` |
+| Датасеты диалогов `U:/A:` и текста, SFT-маска промпта | `vulpes-data` | готово |
+| AdamW, warmup+cosine, CE / masked CE и KL-дистилляция | `vulpes-train` | готово |
+| CLI: tokenizer/train/distill/generate/chat/serve/export-gguf/inspect/dump-tensor | `vulpes-cli` | готово |
+| HTTP-сервер OpenAI API: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health` | `vulpes-cli` | готово |
 
 ## Первая модель
 
@@ -24,8 +25,10 @@
 
 - 0.52M параметров: `dim=128`, `layers=2`, `heads=4`, `kv-heads=2`, `ffn=384`, `ctx=128`, `vocab=1024`
 - обучение на `data/ru_chat.txt` (129 пар «вопрос-ответ», 20 КБ)
-- 400 шагов, loss 6.8 → 0.0094, **47 с** на 16 потоках (≈8700 tok/s; один поток ≈5600 tok/s)
-- отвечает по-русски: на «Привет!» выдаёт «Привет! Я — VULPES, небольшая русскоязычная модель. Чем могу помочь?», на остальные вопросы — частично связный русский текст
+- 400 шагов, loss 6.8 → 0.0042 (SFT-маска: лосс считается только по ответам ассистента), **50 с** на 16 потоках (≈7000–8700 tok/s; один поток ≈5600 tok/s)
+- отвечает по-русски: на «Привет!» выдаёт «Привет! Я — VULPES, небольшая русскоязычная модель. Чем могу помочь?», на остальные вопросы — частично связный русский текст; на «Кто ты?» в многоходовом чате — «Я зовут VULPES…»
+
+`--mask-prompt 0` (или `mask-prompt = 0` в конфиге) возвращает обычный LM-лосс по всем токенам.
 
 Итог дистилляции (ученик 0.20M, 150 шагов, `alpha=0.5`, `T=2`): loss 13.56 → 1.86; на «Привет!» отвечает «Привет! Я — VULPES, небольшая русскоязычная модель.».
 
@@ -46,17 +49,32 @@ cargo build --release -p vulpes-cli
 # 4. Генерация (KV-кэш, ~25 мс на 70 токенов вместе со стартом процесса)
 .\target\release\vulpes.exe generate --model models\tiny-ru.vpm --tokenizer models\ru.vbt --prompt "Привет!" --tokens 80 --temp 0.2 --top-k 20 --top-p 0.95
 
-# 5. Экспорт в GGUF
+# 5. Экспорт в GGUF (f16 по умолчанию; q8_0/q4_0 — квантизация при экспорте, нормы остаются F32)
 .\target\release\vulpes.exe export-gguf --model models\tiny-ru.vpm --tokenizer models\ru.vbt --out models\tiny-ru.gguf
+.\target\release\vulpes.exe export-gguf --model models\tiny-ru.vpm --tokenizer models\ru.vbt --out models\tiny-ru-Q8_0.gguf --quant q8_0
 
 # 6. Проверка в llama.cpp
 C:\Work\llama.cpp\build\bin\llama-cli.exe -m models\tiny-ru.gguf -p "Привет!" -n 50 -st --temp 0.2 --top-k 20
+
+# 7. HTTP-сервер с OpenAI-совместимым API (по умолчанию 127.0.0.1:8080)
+.\target\release\vulpes.exe serve --model models\tiny-ru.vpm --tokenizer models\ru.vbt --port 8080
+python scripts\test_server.py http://127.0.0.1:8080
 ```
+
+Пример запроса к серверу:
+
+```powershell
+$body = @{ model = "vulpes"; messages = @(@{ role = "user"; content = "Привет!" }); max_tokens = 40; temperature = 0.2 } | ConvertTo-Json -Depth 5
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8080/v1/chat/completions -ContentType "application/json; charset=utf-8" -Body ([Text.Encoding]::UTF8.GetBytes($body))
+```
+
+Поддержаны `temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `seed`, `max_tokens`, многоходовые `messages`. Ответы нестримовые (`stream` игнорируется), запросы обрабатываются по одному.
 
 Всё сразу: `scripts\pipeline.ps1`.
 
 Сэмплирование: `--temp 0.8 --top-k 40 --top-p 0.95 --min-p 0.0 --penalty 1.15 --seed 42`.
 `--temp 0` — жадная генерация. Потоки: `VULPES_THREADS=4` (по умолчанию все доступные, до 32; мелкие матрицы сами остаются на одном потоке).
+При заполнении `ctx_len` генерация и чат не останавливаются: половина окна отбрасывается, KV-кэш перебазируется (RoPE-поворот на `-drop`), история чата сдвигается вместе с ним.
 
 ### Дистилляция
 
@@ -117,8 +135,11 @@ cargo test -p vulpes-core --release --features native-kernels
 - `vulpes-core/tests/loss_grad.rs` — CE и KL backward численно
 - `vulpes-core/tests/simd.rs` — GEMM против наивной реализации (размеры не кратны 8, большой размер для многопоточного пути)
 - `vulpes-train/tests/gradcheck.rs` — сквозной gradcheck всей LLAMA: CE + KL, 100 координат
-- `vulpes-nn/tests/kv_cache.rs` — инкрементальный декод с KV-кэшем против полного forward (по токену, неравномерными чанками, после reset)
+- `vulpes-nn/tests/kv_cache.rs` — инкрементальный декод с KV-кэшем против полного forward (по токену, неравномерными чанками, после reset, сдвиг окна `shift`)
+- `vulpes-nn` unit-тест — K после сдвига окна совпадает со свежим префиллом окна
+- `vulpes-core/tests/loss_grad.rs::masked_ce_grad` — masked CE численно, нулевой градиент на маскированных позициях
 - `vulpes-gguf` unit-тест — реальный Q5_K-блок из llama-quantize против эталона
+- `vulpes-cli` unit-тест — разбор/экранирование JSON для сервера; `scripts/test_server.py` — сквозной smoke-тест HTTP API
 
 ## Совместимость с LLAMA / GGUF
 
@@ -132,10 +153,11 @@ cargo test -p vulpes-core --release --features native-kernels
 
 ## Ограничения текущей версии
 
-- KV-кэш есть в инференсе (`forward_cached`), но без скользящего окна: когда позиция доходит до `ctx_len`, генерация останавливается; чат при переполнении сбрасывает историю
+- Скользящее окно: RoPE-перебазирование точно для ключей первого слоя; на глубоких слоях скрытые состояния хранимых токенов посчитаны со старым контекстом (стандартное приближение KV-cache shift)
 - Внимание материализует матрицу `[H, T, T]` — для ctx > 2K нужен flash-вариант
 - Токенизатор: BPE-энкодер O(n²) на чанк, без инкрементального кэша
-- K-кванты поддержаны только на чтение (экспорт — F16/F32); `gemm_tn` в native-режиме однопоточный
+- K-кванты (Q2_K..Q6_K) поддержаны только на чтение; экспорт — F32/F16/Q8_0/Q4_0; `gemm_tn` в native-режиме однопоточный
+- HTTP-сервер однопоточный, без стриминга (SSE) и без системного промпта (нет системного токена в словаре)
 - Учитель и ученик должны использовать одинаковый токенизатор
 - Модель `tiny-ru` — демо пайплайна, не ассистент
 

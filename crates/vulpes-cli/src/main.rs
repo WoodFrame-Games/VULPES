@@ -1,5 +1,7 @@
 //! VULPES command line: tokenizer, train, distill, generate, export-gguf, inspect.
 
+mod server;
+
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -8,7 +10,7 @@ use std::time::Instant;
 
 use vulpes_core::{Ctx, Rng};
 use vulpes_data::Dataset;
-use vulpes_gguf::{ggml_type_name, llama_meta, model_tensors, read_gguf, write_gguf, MetaValue};
+use vulpes_gguf::{ggml_type_name, llama_meta, model_tensors, read_gguf, write_gguf, MetaValue, Quant};
 use vulpes_nn::{sample, KvCache, Llama, LlamaConfig, SampleOpts};
 use vulpes_tokenizer::Tokenizer;
 use vulpes_train::{train, Teacher, TrainConfig};
@@ -25,6 +27,7 @@ fn main() {
         "distill" => distill_cmd(&argv[1..]),
         "generate" => generate_cmd(&argv[1..]),
         "chat" => chat_cmd(&argv[1..]),
+        "serve" => serve_cmd(&argv[1..]),
         "export-gguf" => export_cmd(&argv[1..]),
         "inspect" => inspect_cmd(&argv[1..]),
         "dump-tensor" => dump_tensor_cmd(&argv[1..]),
@@ -103,6 +106,8 @@ fn help() {
                  --tokenizer models/ru.vbt --out models/tiny-ru.vpm --alpha 0.7
   vulpes generate --model models/tiny-ru.vpm --tokenizer models/ru.vbt --prompt "Привет"
   vulpes chat    --model models/tiny-ru.vpm --tokenizer models/ru.vbt
+  vulpes serve   --model models/tiny-ru.vpm --tokenizer models/ru.vbt --port 8080
+                 (OpenAI-compatible: /health, /v1/models, /v1/chat/completions, /v1/completions)
   vulpes export-gguf --model models/tiny-ru.vpm --tokenizer models/ru.vbt --out models/tiny-ru.gguf
   vulpes inspect --model models/tiny-ru.gguf
 
@@ -110,7 +115,7 @@ Model shape comes from flags or --config <k=v file>:
   --dim 256 --layers 4 --heads 8 --kv-heads 4 --ffn 704 --ctx 256
 Training: --steps 600 --batch 8 --lr 3e-3 --warmup 50 --seed 1337 --alpha 0 --temp 2
 Sampling: --temp 0.8 --top-k 40 --top-p 0.95 --min-p 0 --penalty 1.15 --seed 42
-Export:   --f32 (default is F16)
+Export:   --quant f16|f32|q8_0|q4_0 (default f16; --f32 is shorthand for f32; norms stay F32)
 "#
     );
 }
@@ -216,6 +221,10 @@ impl<'a> CfgSrc<'a> {
         self.s(k).map(|x| x == "1" || x == "true").unwrap_or(d)
     }
 
+    fn mask_prompt(&self) -> bool {
+        self.b("mask-prompt", true)
+    }
+
     fn model(&self, vocab: usize) -> LlamaConfig {
         let cfg = LlamaConfig {
             vocab_size: vocab,
@@ -257,15 +266,19 @@ impl<'a> CfgSrc<'a> {
 // train / distill
 // ---------------------------------------------------------------------------
 
-fn load_dataset(a: &Args, tok: &Tokenizer, ctx_len: usize) -> Dataset {
+fn load_dataset(a: &Args, tok: &Tokenizer, ctx_len: usize, mask_prompt: bool) -> Dataset {
     let data = a.req("data");
     let path = Path::new(&data);
-    if a.has("text") {
+    let mut ds = if a.has("text") {
         Dataset::load_text(path, tok, ctx_len)
     } else {
         Dataset::load_chat(path, tok, ctx_len)
     }
-    .unwrap_or_else(|e| die(format!("dataset {}: {}", data, e)))
+    .unwrap_or_else(|e| die(format!("dataset {}: {}", data, e)));
+    if !mask_prompt {
+        ds.disable_mask();
+    }
+    ds
 }
 
 fn train_cmd(argv: &[String]) {
@@ -274,7 +287,7 @@ fn train_cmd(argv: &[String]) {
     let tok = load_tok(&a.req("tokenizer"));
     let out = a.get("out").unwrap_or("models/tiny-ru.vpm").to_string();
     let mcfg = src.model(tok.vocab_size());
-    let ds = load_dataset(&a, &tok, mcfg.ctx_len);
+    let ds = load_dataset(&a, &tok, mcfg.ctx_len, src.mask_prompt());
     eprintln!(
         "data: {} sequences x {} tokens, vocab {}",
         ds.len(),
@@ -351,7 +364,7 @@ fn distill_cmd(argv: &[String]) {
             tcfg.ctx_len, model.cfg.ctx_len, train_ctx
         );
     }
-    let ds = load_dataset(&a, &tok, train_ctx);
+    let ds = load_dataset(&a, &tok, train_ctx, src.mask_prompt());
     let tcfg_train = src.train_cfg(train_ctx);
     let alpha = if tcfg_train.distill_alpha > 0.0 { tcfg_train.distill_alpha } else { 0.5 };
     eprintln!("distillation: alpha={} temp={}", alpha, tcfg_train.distill_temp);
@@ -433,11 +446,15 @@ fn generate_cached(
             bytes.extend_from_slice(t);
         }
         flush_utf8(&bytes, &mut printed);
-        if cache.len >= ctx_len {
-            break;
+        // Sliding window: when the context is full, drop the older half and rebase the cache.
+        if cache.len + 1 > ctx_len {
+            let drop = (ctx_len / 2).max(1).min(cache.len);
+            cache.shift(drop, r.model.cfg.rope_base);
+            history.drain(..drop);
         }
         let pos = cache.len;
         let out = r.model.forward_cached(&r.ctx, cache, &[next], pos);
+        history.push(next);
         last = out.data[out.data.len() - v..].to_vec();
     }
     generated
@@ -518,19 +535,25 @@ fn chat_cmd(argv: &[String]) {
         let mut turn = vec![tok.user];
         turn.extend(tok.encode(line));
         turn.push(tok.assistant);
-        // Reset the dialogue when the next turn (plus one token of room) no longer fits.
-        if history.len() + turn.len() + 1 > ctx_len {
-            cache.reset();
-            history.clear();
+        if turn.len() > ctx_len {
+            turn = turn[turn.len() - ctx_len..].to_vec();
         }
-        if turn.len() >= ctx_len {
-            let keep = (ctx_len / 2).max(1);
-            turn = turn[turn.len() - keep..].to_vec();
+        // Slide the window until the turn fits; cache.len == history.len always holds.
+        while history.len() + turn.len() > ctx_len && !history.is_empty() {
+            let over = history.len() + turn.len() - ctx_len;
+            let drop = over.max(1).min(history.len());
+            cache.shift(drop, r.model.cfg.rope_base);
+            history.drain(..drop);
         }
         print!("bot> ");
         io::stdout().flush().ok();
         generate_cached(&mut r, &tok, &mut cache, &turn, &mut history, max_new, &opts, &mut rng);
         // Record the turn boundary in the cache so the next turn continues cleanly.
+        if cache.len + 1 > ctx_len {
+            let drop = (ctx_len / 2).max(1).min(cache.len);
+            cache.shift(drop, r.model.cfg.rope_base);
+            history.drain(..drop);
+        }
         if cache.len < ctx_len {
             let pos = cache.len;
             r.model.forward_cached(&r.ctx, &mut cache, &[tok.eos], pos);
@@ -538,6 +561,15 @@ fn chat_cmd(argv: &[String]) {
         }
         println!();
     }
+}
+
+fn serve_cmd(argv: &[String]) {
+    let a = Args::parse(argv);
+    let tok = load_tok(&a.req("tokenizer"));
+    let model = a.req("model");
+    let host = a.get("host").unwrap_or("127.0.0.1").to_string();
+    let port = a.u("port", 8080) as u16;
+    server::run(&model, &tok, &host, port);
 }
 
 // ---------------------------------------------------------------------------
@@ -559,11 +591,16 @@ fn export_cmd(argv: &[String]) {
             tok.vocab_size()
         ));
     }
-    let f16 = !a.has("f32");
+    let quant = if a.has("f32") {
+        Quant::F32
+    } else {
+        let q = a.get("quant").unwrap_or("f16");
+        Quant::from_name(q).unwrap_or_else(|| die(format!("unknown --quant '{}' (f16, f32, q8_0, q4_0)", q)))
+    };
     let name = a.get("name").unwrap_or("vulpes-tiny-ru").to_string();
-    let meta = llama_meta(&model.cfg, &tok, &name, f16);
+    let meta = llama_meta(&model.cfg, &tok, &name, quant.file_type());
     let tensors = model_tensors(&c, &model);
-    write_gguf(Path::new(&out), &meta, &tensors, f16)
+    write_gguf(Path::new(&out), &meta, &tensors, quant)
         .unwrap_or_else(|e| die(format!("write {}: {}", out, e)));
     let bytes = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
     eprintln!(
@@ -571,7 +608,7 @@ fn export_cmd(argv: &[String]) {
         out,
         tensors.len(),
         bytes as f64 / 1e6,
-        if f16 { "F16" } else { "F32" }
+        quant.name()
     );
 }
 

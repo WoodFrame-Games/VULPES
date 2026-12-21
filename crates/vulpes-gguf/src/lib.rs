@@ -667,6 +667,46 @@ fn dequant_q6_k(b: &[u8], p: usize, out: &mut Vec<f32>) {
 // writer
 // ---------------------------------------------------------------------------
 
+/// Output quantization for exported GGUF tensors.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Quant {
+    F32,
+    F16,
+    Q8_0,
+    Q4_0,
+}
+
+impl Quant {
+    pub fn from_name(s: &str) -> Option<Quant> {
+        match s.to_ascii_lowercase().as_str() {
+            "f32" | "fp32" => Some(Quant::F32),
+            "f16" | "fp16" => Some(Quant::F16),
+            "q8_0" | "q8" => Some(Quant::Q8_0),
+            "q4_0" | "q4" => Some(Quant::Q4_0),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Quant::F32 => "F32",
+            Quant::F16 => "F16",
+            Quant::Q8_0 => "Q8_0",
+            Quant::Q4_0 => "Q4_0",
+        }
+    }
+
+    /// GGUF general.file_type value.
+    pub fn file_type(self) -> u32 {
+        match self {
+            Quant::F32 => 0,
+            Quant::F16 => 1,
+            Quant::Q4_0 => 2,
+            Quant::Q8_0 => 7,
+        }
+    }
+}
+
 fn put_u32(v: &mut Vec<u8>, x: u32) {
     v.extend_from_slice(&x.to_le_bytes());
 }
@@ -744,7 +784,7 @@ pub fn write_gguf(
     path: &Path,
     meta: &[(String, MetaValue)],
     tensors: &[OutTensor],
-    use_f16: bool,
+    quant: Quant,
 ) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
@@ -760,15 +800,48 @@ pub fn write_gguf(
         put_kv(&mut header, k, v);
     }
 
-    // Tensor infos with aligned offsets. Per-tensor type: F16 unless keep_f32.
+    // Tensor infos with aligned offsets. Per-tensor type: norms and unaligned
+    // rows stay F32/F16; the rest get the requested quantization.
     let mut offset = 0usize;
     let mut offsets = Vec::with_capacity(tensors.len());
     let mut types = Vec::with_capacity(tensors.len());
     for t in tensors {
-        let ty = if use_f16 && !t.keep_f32 { 1u32 } else { 0u32 };
-        types.push(ty);
         let n: usize = t.shape.iter().product();
-        let bytes = if ty == 1 { n * 2 } else { n * 4 };
+        let row = *t.shape.last().unwrap_or(&0);
+        let quantizable = !t.keep_f32 && row % 32 == 0 && matches!(quant, Quant::Q8_0 | Quant::Q4_0);
+        let ty = match quant {
+            Quant::F32 => 0u32,
+            Quant::F16 => {
+                if t.keep_f32 {
+                    0
+                } else {
+                    1
+                }
+            }
+            Quant::Q8_0 | Quant::Q4_0 => {
+                if t.keep_f32 {
+                    0
+                } else if quantizable {
+                    if quant == Quant::Q8_0 {
+                        8
+                    } else {
+                        2
+                    }
+                } else {
+                    1
+                }
+            }
+        };
+        types.push(ty);
+        let bytes = if ty == 1 {
+            n * 2
+        } else if ty == 0 {
+            n * 4
+        } else if ty == 8 {
+            n / 32 * 34
+        } else {
+            n / 32 * 18
+        };
         offsets.push(offset);
         offset += bytes;
         offset = (offset + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
@@ -792,16 +865,12 @@ pub fn write_gguf(
 
     for (ti, t) in tensors.iter().enumerate() {
         let ty = types[ti];
-        let mut buf: Vec<u8> = Vec::with_capacity(t.data.len() * if ty == 1 { 2 } else { 4 });
-        if ty == 1 {
-            for v in &t.data {
-                buf.extend_from_slice(&f32_to_f16(*v).to_le_bytes());
-            }
-        } else {
-            for v in &t.data {
-                buf.extend_from_slice(&v.to_bits().to_le_bytes());
-            }
-        }
+        let buf: Vec<u8> = match ty {
+            0 => t.data.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect(),
+            1 => t.data.iter().flat_map(|v| f32_to_f16(*v).to_le_bytes()).collect(),
+            8 => quantize_q8_0(&t.data),
+            _ => quantize_q4_0(&t.data),
+        };
         file.write_all(&buf)?;
         let written = offsets[ti] + buf.len();
         let padded = (written + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
@@ -839,7 +908,45 @@ pub fn token_to_string(table: &[char; 256], bytes: &[u8]) -> String {
     bytes.iter().map(|b| table[*b as usize]).collect()
 }
 
-pub fn llama_meta(cfg: &LlamaConfig, tok: &Tokenizer, name: &str, f16: bool) -> Vec<(String, MetaValue)> {
+/// Q8_0: blocks of 32 values, f16 scale + 32 i8 quants (d = amax / 127).
+pub fn quantize_q8_0(data: &[f32]) -> Vec<u8> {
+    assert_eq!(data.len() % 32, 0);
+    let mut out = Vec::with_capacity(data.len() / 32 * 34);
+    for chunk in data.chunks(32) {
+        let amax = chunk.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let d = amax / 127.0;
+        let id = if d > 0.0 { 1.0 / d } else { 0.0 };
+        out.extend_from_slice(&f32_to_f16(d).to_le_bytes());
+        for &v in chunk {
+            let q = (v * id).round().clamp(-127.0, 127.0) as i8;
+            out.push(q as u8);
+        }
+    }
+    out
+}
+
+/// Q4_0: blocks of 32 values, f16 scale + 16 packed nibble bytes.
+/// Value = (nibble - 8) * d; low nibble holds elements 0..16, high nibble 16..32.
+pub fn quantize_q4_0(data: &[f32]) -> Vec<u8> {
+    assert_eq!(data.len() % 32, 0);
+    let mut out = Vec::with_capacity(data.len() / 32 * 18);
+    for chunk in data.chunks(32) {
+        let amax = chunk.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let d = amax / 7.0;
+        let id = if d > 0.0 { 1.0 / d } else { 0.0 };
+        out.extend_from_slice(&f32_to_f16(d).to_le_bytes());
+        let mut q = [0u8; 32];
+        for (i, &v) in chunk.iter().enumerate() {
+            q[i] = ((v * id).round() + 8.0).clamp(0.0, 15.0) as u8;
+        }
+        for j in 0..16 {
+            out.push(q[j] | (q[j + 16] << 4));
+        }
+    }
+    out
+}
+
+pub fn llama_meta(cfg: &LlamaConfig, tok: &Tokenizer, name: &str, file_type: u32) -> Vec<(String, MetaValue)> {
     let table = byte_to_unicode();
     let tokens: Vec<String> = tok.tokens.iter().map(|t| token_to_string(&table, t)).collect();
     // gpt2 byte-level BPE: llama.cpp expects NORMAL for mapped byte chars and
@@ -867,7 +974,7 @@ pub fn llama_meta(cfg: &LlamaConfig, tok: &Tokenizer, name: &str, f16: bool) -> 
     let m: Vec<(String, MetaValue)> = vec![
         ("general.architecture".into(), MetaValue::Str("llama".into())),
         ("general.name".into(), MetaValue::Str(name.to_string())),
-        ("general.file_type".into(), MetaValue::U32(if f16 { 1 } else { 0 })),
+        ("general.file_type".into(), MetaValue::U32(file_type)),
         ("llama.context_length".into(), MetaValue::U32(cfg.ctx_len as u32)),
         ("llama.embedding_length".into(), MetaValue::U32(cfg.dim as u32)),
         ("llama.block_count".into(), MetaValue::U32(cfg.n_layers as u32)),

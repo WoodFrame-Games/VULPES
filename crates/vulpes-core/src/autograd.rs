@@ -29,6 +29,7 @@ pub enum Op {
     RepeatKv { x: usize, rep: usize },
     TransposeHd { x: usize },
     CrossEntropy { logits: usize, targets: Vec<u32> },
+    CrossEntropyMasked { logits: usize, targets: Vec<u32>, mask: Vec<u8> },
     KlDiv { student: usize, teacher: usize, temp: f32 },
 }
 
@@ -406,6 +407,25 @@ impl Ctx {
                 dl.scale_inplace(inv);
                 vec![(*logits, dl)]
             }
+            Op::CrossEntropyMasked { logits, targets, mask } => {
+                let ld = &self.nodes[*logits].data;
+                let (t, v) = (ld.shape[0], ld.shape[1]);
+                let mut dl = ops::softmax(ld);
+                let mut count = 0.0f32;
+                for i in 0..t {
+                    if mask[i] != 0 {
+                        dl.data[i * v + targets[i] as usize] -= 1.0;
+                        count += 1.0;
+                    } else {
+                        for j in 0..v {
+                            dl.data[i * v + j] = 0.0;
+                        }
+                    }
+                }
+                let inv = g.data[0] / count.max(1.0);
+                dl.scale_inplace(inv);
+                vec![(*logits, dl)]
+            }
             Op::KlDiv { student, teacher, temp } => {
                 let sd = &self.nodes[*student].data;
                 let td = &self.nodes[*teacher].data;
@@ -507,6 +527,15 @@ impl Ctx {
     pub fn cross_entropy(&mut self, logits: usize, targets: &[u32]) -> usize {
         let (loss, _) = ops::cross_entropy(&self.nodes[logits].data, targets);
         self.push(loss, Op::CrossEntropy { logits, targets: targets.to_vec() }, &[logits])
+    }
+
+    pub fn cross_entropy_masked(&mut self, logits: usize, targets: &[u32], mask: &[u8]) -> usize {
+        let (loss, _) = ops::cross_entropy_masked(&self.nodes[logits].data, targets, mask);
+        self.push(
+            loss,
+            Op::CrossEntropyMasked { logits, targets: targets.to_vec(), mask: mask.to_vec() },
+            &[logits],
+        )
     }
 
     pub fn kl_div(&mut self, student: usize, teacher: usize, temp: f32) -> usize {
