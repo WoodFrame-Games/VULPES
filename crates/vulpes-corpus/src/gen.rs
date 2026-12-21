@@ -33,6 +33,10 @@ pub struct GenConfig {
     pub log_every: usize,
     pub request_timeout: Duration,
     pub retry_delay: Duration,
+    /// Additional teacher endpoints (url, workers), e.g. a lighter model on a
+    /// phone served through Minerva. They share the same prompt queue; every
+    /// output line is tagged with its `source` URL.
+    pub extra_urls: Vec<(String, usize)>,
 }
 
 impl Default for GenConfig {
@@ -51,6 +55,7 @@ impl Default for GenConfig {
             log_every: 200,
             request_timeout: Duration::from_secs(900),
             retry_delay: Duration::from_secs(2),
+            extra_urls: Vec::new(),
         }
     }
 }
@@ -64,6 +69,8 @@ pub struct GenReport {
     pub seconds: f32,
     pub target_reached: bool,
     pub interrupted: bool,
+    /// (source URL, new prompts, new tokens) per endpoint, in config order.
+    pub per_source: Vec<(String, usize, u64)>,
 }
 
 pub fn commas(n: u64) -> String {
@@ -128,6 +135,7 @@ struct Stats {
     new_prompts: usize,
     new_tokens: u64,
     failed: usize,
+    by_source: std::collections::HashMap<String, (usize, u64)>,
 }
 
 impl Shared {
@@ -171,7 +179,7 @@ fn parse_completion(text: &str) -> Option<Rec> {
     Some(Rec { completion: trimmed.to_string(), tokens })
 }
 
-fn ask(cfg: &GenConfig, prompt: &str, shared: &Shared) -> Option<Rec> {
+fn ask(cfg: &GenConfig, base_url: &str, prompt: &str, shared: &Shared) -> Option<Rec> {
     let stop = cfg.stop.iter().map(|s| quote(s)).collect::<Vec<_>>().join(",");
     let body = format!(
         "{{\"model\":{},\"prompt\":{},\"max_tokens\":{},\"temperature\":{},\"top_p\":{},\"stop\":[{}]}}",
@@ -182,7 +190,7 @@ fn ask(cfg: &GenConfig, prompt: &str, shared: &Shared) -> Option<Rec> {
         cfg.top_p,
         stop
     );
-    let url = format!("{}/v1/completions", cfg.url.trim_end_matches('/'));
+    let url = format!("{}/v1/completions", base_url.trim_end_matches('/'));
     let retries = 4usize;
     for attempt in 0..retries {
         if shared.halted() || vulpes_core::stop::stop_requested() {
@@ -205,16 +213,23 @@ fn ask(cfg: &GenConfig, prompt: &str, shared: &Shared) -> Option<Rec> {
     None
 }
 
-fn wait_healthy(cfg: &GenConfig, shared: &Shared) {
-    let url = format!("{}/health", cfg.url.trim_end_matches('/'));
-    while !shared.halted() && !vulpes_core::stop::stop_requested() {
+fn wait_healthy(base_url: &str, shared: &Shared) -> bool {
+    let url = format!("{}/health", base_url.trim_end_matches('/'));
+    loop {
+        if shared.halted() || vulpes_core::stop::stop_requested() {
+            return false;
+        }
         if let Ok(r) = http::get(&url, Duration::from_secs(2)) {
             if r.status == 200 {
-                return;
+                return true;
             }
         }
+        // Nothing left for this worker to pick up: don't wait forever on a dead endpoint.
+        if shared.queue.lock().unwrap().is_empty() {
+            return false;
+        }
         if sleep_or_stop(shared, Duration::from_secs(3)) {
-            return;
+            return false;
         }
     }
 }
@@ -262,6 +277,7 @@ pub fn generate(cfg: &GenConfig) -> Result<GenReport, String> {
             seconds: t0.elapsed().as_secs_f32(),
             target_reached: have_tokens >= cfg.target_tokens,
             interrupted: false,
+            per_source: Vec::new(),
         });
     }
 
@@ -272,61 +288,81 @@ pub fn generate(cfg: &GenConfig) -> Result<GenReport, String> {
         halt: AtomicBool::new(false),
     };
 
-    let workers = cfg.workers.max(1);
+    // (endpoint URL, worker threads for it): primary teacher first, then extras.
+    let mut endpoints: Vec<(String, usize)> = vec![(cfg.url.clone(), cfg.workers.max(1))];
+    for (u, w) in &cfg.extra_urls {
+        if !u.trim().is_empty() {
+            endpoints.push((u.trim().to_string(), (*w).max(1)));
+        }
+    }
+    let shared_ref = &shared;
     std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                loop {
-                    if shared.halted() || vulpes_core::stop::stop_requested() {
-                        break;
-                    }
-                    let prompt = { shared.queue.lock().unwrap().pop_front() };
-                    let Some(prompt) = prompt else { break };
-                    let Some(rec) = ask(cfg, &prompt, &shared) else {
-                        if shared.halted() || vulpes_core::stop::stop_requested() {
+        for (endpoint_url, count) in &endpoints {
+            for _ in 0..*count {
+                let base_url = endpoint_url.clone();
+                scope.spawn(move || {
+                    let mut healthy = true;
+                    loop {
+                        if shared_ref.halted() || vulpes_core::stop::stop_requested() {
                             break;
                         }
-                        shared.stats.lock().unwrap().failed += 1;
-                        // Server down or a transient error: wait for it and retry
-                        // the same prompt instead of burning the queue.
-                        wait_healthy(cfg, &shared);
-                        if shared.halted() || vulpes_core::stop::stop_requested() {
-                            break;
+                        if !healthy {
+                            if !wait_healthy(&base_url, shared_ref) {
+                                break;
+                            }
+                            healthy = true;
                         }
-                        shared.queue.lock().unwrap().push_back(prompt);
-                        sleep_or_stop(&shared, Duration::from_millis(200));
-                        continue;
-                    };
-                    let line = format!(
-                        "{{\"prompt\": {}, \"completion\": {}, \"tokens\": {}}}\n",
-                        quote(&prompt),
-                        quote(&rec.completion),
-                        rec.tokens
-                    );
-                    {
-                        let mut w = shared.writer.lock().unwrap();
-                        if let Err(e) = w.write_all(line.as_bytes()).and_then(|_| w.flush()) {
-                            eprintln!("warning: write {}: {}", cfg.out.display(), e);
-                        }
-                    }
-                    let mut st = shared.stats.lock().unwrap();
-                    st.new_prompts += 1;
-                    st.new_tokens += rec.tokens;
-                    let total = have_tokens + st.new_tokens;
-                    if total >= cfg.target_tokens {
-                        shared.halt.store(true, Ordering::SeqCst);
-                    }
-                    if cfg.log_every > 0 && st.new_prompts % cfg.log_every == 0 {
-                        let el = t0.elapsed().as_secs_f32().max(1e-6);
-                        eprintln!(
-                            "  {} tokens, {} new prompts, {:.0} t/s",
-                            commas(total),
-                            commas(st.new_prompts as u64),
-                            st.new_tokens as f32 / el
+                        let prompt = { shared_ref.queue.lock().unwrap().pop_front() };
+                        let Some(prompt) = prompt else { break };
+                        let Some(rec) = ask(cfg, &base_url, &prompt, shared_ref) else {
+                            if shared_ref.halted() || vulpes_core::stop::stop_requested() {
+                                break;
+                            }
+                            shared_ref.stats.lock().unwrap().failed += 1;
+                            // Give the prompt back to the shared queue so other
+                            // teachers keep working while this one is unavailable.
+                            shared_ref.queue.lock().unwrap().push_back(prompt);
+                            healthy = false;
+                            if sleep_or_stop(shared_ref, Duration::from_millis(200)) {
+                                break;
+                            }
+                            continue;
+                        };
+                        let line = format!(
+                            "{{\"prompt\": {}, \"completion\": {}, \"tokens\": {}, \"source\": {}}}\n",
+                            quote(&prompt),
+                            quote(&rec.completion),
+                            rec.tokens,
+                            quote(&base_url)
                         );
+                        {
+                            let mut w = shared_ref.writer.lock().unwrap();
+                            if let Err(e) = w.write_all(line.as_bytes()).and_then(|_| w.flush()) {
+                                eprintln!("warning: write {}: {}", cfg.out.display(), e);
+                            }
+                        }
+                        let mut st = shared_ref.stats.lock().unwrap();
+                        st.new_prompts += 1;
+                        st.new_tokens += rec.tokens;
+                        let e = st.by_source.entry(base_url.clone()).or_insert((0, 0));
+                        e.0 += 1;
+                        e.1 += rec.tokens;
+                        let total = have_tokens + st.new_tokens;
+                        if total >= cfg.target_tokens {
+                            shared_ref.halt.store(true, Ordering::SeqCst);
+                        }
+                        if cfg.log_every > 0 && st.new_prompts % cfg.log_every == 0 {
+                            let el = t0.elapsed().as_secs_f32().max(1e-6);
+                            eprintln!(
+                                "  {} tokens, {} new prompts, {:.0} t/s",
+                                commas(total),
+                                commas(st.new_prompts as u64),
+                                st.new_tokens as f32 / el
+                            );
+                        }
                     }
-                }
-            });
+                });
+            }
         }
     });
 
@@ -335,6 +371,14 @@ pub fn generate(cfg: &GenConfig) -> Result<GenReport, String> {
     let stats = shared.stats.into_inner().unwrap();
     let total = have_tokens + stats.new_tokens;
     let target_reached = total >= cfg.target_tokens;
+    let mut per_source: Vec<(String, usize, u64)> = Vec::new();
+    for (url, _) in &endpoints {
+        if per_source.iter().any(|(u, _, _)| u == url) {
+            continue;
+        }
+        let (p, t) = stats.by_source.get(url).copied().unwrap_or((0, 0));
+        per_source.push((url.clone(), p, t));
+    }
     Ok(GenReport {
         initial_tokens: have_tokens,
         new_prompts: stats.new_prompts,
@@ -344,6 +388,7 @@ pub fn generate(cfg: &GenConfig) -> Result<GenReport, String> {
         seconds: t0.elapsed().as_secs_f32(),
         target_reached,
         interrupted: vulpes_core::stop::stop_requested() && !target_reached,
+        per_source,
     })
 }
 
@@ -364,6 +409,12 @@ mod tests {
 
     impl Mock {
         fn start() -> Mock {
+            Self::start_delayed(0)
+        }
+
+        /// `delay_ms` is added before each completion response to simulate a
+        /// slower teacher (e.g. a phone) during concurrency tests.
+        fn start_delayed(delay_ms: u64) -> Mock {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let port = listener.local_addr().unwrap().port();
@@ -424,6 +475,9 @@ mod tests {
                                     let j = Json::parse(&text).unwrap();
                                     let prompt = j.get("prompt").unwrap().as_str().unwrap().to_string();
                                     req2.lock().unwrap().push(prompt.clone());
+                                    if delay_ms > 0 {
+                                        std::thread::sleep(Duration::from_millis(delay_ms));
+                                    }
                                     let out = format!(
                                         "{{\"choices\":[{{\"text\":\" ending for {}\"}}],\"usage\":{{\"completion_tokens\":5}}}}",
                                         prompt
@@ -548,6 +602,57 @@ mod tests {
         assert_eq!(tokens, 60);
         assert_eq!(lines, 12);
         assert_eq!(mock.requests.lock().unwrap().len(), 12);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extra_endpoint_shares_queue_and_tags_source() {
+        // PC teacher is slower; the "phone" endpoint is fast. Both must get work,
+        // all prompts must be produced exactly once, and lines carry `source`.
+        let pc = Mock::start_delayed(8);
+        let phone = Mock::start_delayed(0);
+        let dir = temp_dir("multi");
+        let prompts = dir.join("prompts.jsonl");
+        let out = dir.join("teacher.jsonl");
+        let mut p = String::new();
+        for i in 0..24 {
+            p.push_str(&format!("{{\"prompt\": \"multi story {}\"}}\n", i));
+        }
+        fs::write(&prompts, p).unwrap();
+        let cfg = GenConfig {
+            url: pc.url.clone(),
+            prompts: prompts.clone(),
+            out: out.clone(),
+            target_tokens: 10_000,
+            workers: 1,
+            extra_urls: vec![(phone.url.clone(), 1)],
+            log_every: 0,
+            retry_delay: Duration::from_millis(10),
+            ..Default::default()
+        };
+        let rep = generate(&cfg).unwrap();
+        assert_eq!(rep.new_prompts, 24);
+        assert_eq!(rep.new_tokens, 120);
+        let (done, tokens, lines) = scan_done(&out);
+        assert_eq!(lines, 24);
+        assert_eq!(tokens, 120);
+        assert_eq!(done.len(), 24);
+        let text = fs::read_to_string(&out).unwrap();
+        let pc_tag = format!("\"source\": \"{}\"", pc.url);
+        let phone_tag = format!("\"source\": \"{}\"", phone.url);
+        let pc_lines = text.lines().filter(|l| l.contains(&pc_tag)).count();
+        let phone_lines = text.lines().filter(|l| l.contains(&phone_tag)).count();
+        assert_eq!(pc_lines + phone_lines, 24);
+        assert!(pc_lines > 0, "PC teacher got no prompts");
+        assert!(phone_lines > 0, "phone teacher got no prompts");
+        assert_eq!(pc.requests.lock().unwrap().len(), pc_lines);
+        assert_eq!(phone.requests.lock().unwrap().len(), phone_lines);
+        assert_eq!(rep.per_source.len(), 2);
+        assert_eq!(rep.per_source[0].0, pc.url);
+        assert_eq!(rep.per_source[0].1, pc_lines);
+        assert_eq!(rep.per_source[1].0, phone.url);
+        assert_eq!(rep.per_source[1].1, phone_lines);
+        assert_eq!(rep.per_source[0].2 + rep.per_source[1].2, 120);
         let _ = fs::remove_dir_all(&dir);
     }
 

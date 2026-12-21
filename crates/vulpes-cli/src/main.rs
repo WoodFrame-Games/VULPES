@@ -164,7 +164,8 @@ fn help() {
   vulpes corpus prompts --train TinyStories.txt --out prompts.jsonl [--limit 200000]
   vulpes corpus gen --prompts prompts.jsonl --out teacher.jsonl --target-tokens 5000000 --workers 2 \
       --minerva-dir C:\Work\Minerva --teacher-model C:\Work\gguf\teacher.gguf \
-      --llama-bin-dir C:\Work\llama.cpp\build-vulkan\bin [--ctx 2048] [--port 8091] [--threads 8]
+      --llama-bin-dir C:\Work\llama.cpp\build-vulkan\bin [--ctx 2048] [--port 8091] [--threads 8] \
+      [--extra-urls http://127.0.0.1:8092 --extra-workers 2]  (more teachers, e.g. a phone via Minerva)
   vulpes corpus chat --teacher teacher.jsonl --train-out models/teacher_train.txt \
       --val-out models/teacher_val.txt --val-count 40
   vulpes corpus fetch-ru --mb 2.0 --out models/corpus_ru.txt
@@ -517,6 +518,12 @@ fn corpus_gen_cmd(a: &Args) {
     if let Some(s) = a.get("stop") {
         cfg.stop = s.split(',').map(|x| x.to_string()).collect();
     }
+    if let Some(list) = a.get("extra-urls") {
+        let per = a.u("extra-workers", 2).max(1);
+        for u in list.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()) {
+            cfg.extra_urls.push((u.to_string(), per));
+        }
+    }
     let mut teacher: Option<vulpes_corpus::MinervaServe> = None;
     if let Some(dir) = a.get("minerva-dir") {
         let dir = PathBuf::from(dir);
@@ -569,6 +576,9 @@ fn corpus_gen_cmd(a: &Args) {
                 rep.new_tokens as f32 / rep.seconds.max(1e-6),
                 rep.failed
             );
+            for (url, prompts, tokens) in &rep.per_source {
+                eprintln!("  {}: {} prompts, {} tokens", url, prompts, vulpes_corpus::commas(*tokens));
+            }
             if rep.interrupted {
                 eprintln!("interrupted — rerun the same command to resume (completed prompts are skipped)");
             }
