@@ -1,6 +1,9 @@
 //! VULPES command line: tokenizer, train, distill, generate, export-gguf, inspect.
 
+mod grammar;
 mod server;
+
+use grammar::JsonGrammar;
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
@@ -124,6 +127,7 @@ Training: --steps 600 --batch 8 --lr 3e-3 --warmup 50 --seed 1337 --alpha 0 --te
           --mask-prompt 0|1 (SFT loss only on answers, default 1 for chat data)
 Sampling: --temp 0.8 --top-k 40 --top-p 0.95 --min-p 0 --penalty 1.15 --seed 42
           --mirostat 2 --tau 5 --eta 0.1 (mirostat v2 instead of top-k/top-p)
+          --grammar json|json-object (constrained decoding; stops when the JSON value is complete)
 Export:   --quant f16|f32|q8_0|q4_0|q4_k|q6_k (default f16; --f32 is shorthand for f32; norms stay F32;
           q4_k/q6_k quantize only tensors whose row length is a multiple of 256, others fall back to F16)
 "#
@@ -546,6 +550,7 @@ fn generate_cached(
     history: &mut Vec<u32>,
     max_new: usize,
     sampler: &mut Sampler,
+    grammar: &mut Option<JsonGrammar>,
     rng: &mut Rng,
 ) -> Vec<u32> {
     let v = r.model.cfg.vocab_size;
@@ -559,10 +564,31 @@ fn generate_cached(
     let mut bytes: Vec<u8> = Vec::new();
 
     for _ in 0..max_new {
+        // Grammar-constrained decoding: stop as soon as the root value is complete,
+        // otherwise mask every token whose bytes would violate the grammar.
+        if let Some(g) = grammar.as_ref() {
+            if g.accepting() {
+                break;
+            }
+        }
         let recent = &history[history.len().saturating_sub(64)..];
-        let next = sampler.next(&last, recent, rng);
+        let next = if let Some(g) = grammar.as_mut() {
+            let mut masked = last.clone();
+            mask_for_grammar(g, tok, &mut masked);
+            sampler.next(&masked, recent, rng)
+        } else {
+            sampler.next(&last, recent, rng)
+        };
         if next == tok.eos || tok.is_special(next) {
             break;
+        }
+        if let Some(g) = grammar.as_mut() {
+            if let Some(t) = tok.tokens.get(next as usize) {
+                for &b in t {
+                    let ok = g.feed(b);
+                    debug_assert!(ok, "grammar accepted a masked token");
+                }
+            }
         }
         generated.push(next);
         history.push(next);
@@ -584,6 +610,31 @@ fn generate_cached(
     generated
 }
 
+/// Mask logits of tokens that would break the JSON grammar. Special tokens are
+/// always masked (the grammar ends the loop at the accepting state).
+fn mask_for_grammar(g: &JsonGrammar, tok: &Tokenizer, logits: &mut [f32]) {
+    for id in 0..tok.tokens.len().min(logits.len()) {
+        if tok.is_special(id as u32) {
+            logits[id] = f32::NEG_INFINITY;
+            continue;
+        }
+        let mut test = g.clone();
+        let ok = tok.tokens[id].iter().all(|&b| test.feed(b));
+        if !ok {
+            logits[id] = f32::NEG_INFINITY;
+        }
+    }
+}
+
+fn grammar_from_args(a: &Args) -> Option<JsonGrammar> {
+    match a.get("grammar") {
+        None => None,
+        Some("json") => Some(JsonGrammar::new()),
+        Some("json-object") => Some(JsonGrammar::object()),
+        Some(other) => die(format!("unknown grammar '{}' (supported: json, json-object)", other)),
+    }
+}
+
 fn generate_cmd(argv: &[String]) {
     let a = Args::parse(argv);
     let tok = load_tok(&a.req("tokenizer"));
@@ -591,6 +642,7 @@ fn generate_cmd(argv: &[String]) {
     let prompt = a.req("prompt");
     let max_new = a.u("tokens", 120);
     let mut sampler = sampler_from_args(&a);
+    let mut grammar = grammar_from_args(&a);
 
     let prompt_ids = if a.has("raw") { tok.encode(&prompt) } else { tok.chat_prompt(&prompt) };
     let ctx_len = r.model.cfg.ctx_len;
@@ -604,7 +656,7 @@ fn generate_cmd(argv: &[String]) {
     print!("{}", prompt);
     io::stdout().flush().ok();
     let mut rng = Rng::new(a.u("seed", 42) as u64);
-    generate_cached(&mut r, &tok, &mut cache, prefill, &mut history, max_new, &mut sampler, &mut rng);
+    generate_cached(&mut r, &tok, &mut cache, prefill, &mut history, max_new, &mut sampler, &mut grammar, &mut rng);
     println!();
     if a.has("ids") {
         println!("ids: {}", history.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","));
@@ -671,7 +723,8 @@ fn chat_cmd(argv: &[String]) {
         }
         print!("bot> ");
         io::stdout().flush().ok();
-        generate_cached(&mut r, &tok, &mut cache, &turn, &mut history, max_new, &mut sampler, &mut rng);
+        let mut grammar = grammar_from_args(&a);
+        generate_cached(&mut r, &tok, &mut cache, &turn, &mut history, max_new, &mut sampler, &mut grammar, &mut rng);
         // Record the turn boundary in the cache so the next turn continues cleanly.
         if cache.len + 1 > ctx_len {
             let drop = (ctx_len / 2).max(1).min(cache.len);

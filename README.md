@@ -16,7 +16,7 @@
 | GGUF v3 reader/writer: F32, F16, BF16, Q4_0/Q4_1/Q5_0/Q5_1/Q8_0, Q2_K..Q6_K; экспорт F32/F16/Q8_0/Q4_0/Q4_K/Q6_K; чтение потоково с диска | `vulpes-gguf` | готово, де-квант бит-в-бит с эталоном `gguf` |
 | Датасеты диалогов `U:/A:`, текста, `--tokens` id-файла; плоское хранение (окна — срезы без копий), SFT-маска промпта | `vulpes-data` | готово |
 | AdamW (с сохранением состояния), warmup+cosine, CE / masked CE / KL, валидация, CSV-лог, resume | `vulpes-train` | готово |
-| CLI: tokenizer/train/distill/generate/chat/serve/export-gguf/inspect/eval/dump-tensor | `vulpes-cli` | готово |
+| CLI: tokenizer/train/distill/generate/chat/serve/export-gguf/inspect/eval/dump-tensor; JSON-грамматика (`--grammar json|json-object`) | `vulpes-cli` | готово |
 | HTTP-сервер OpenAI API: `/v1/chat/completions`, `/v1/completions` (+SSE `stream: true`), `/v1/models`, `/health`; поток на соединение | `vulpes-cli` | готово |
 
 ## Первая модель
@@ -90,7 +90,7 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8080/v1/chat/completions -C
 
 Всё сразу: `scripts\pipeline.ps1`.
 
-Сэмплирование: `--temp 0.8 --top-k 40 --top-p 0.95 --min-p 0.0 --penalty 1.15 --seed 42` или `--mirostat 2 --tau 5 --eta 0.1` (mirostat v2 вместо top-k/top-p).
+Сэмплирование: `--temp 0.8 --top-k 40 --top-p 0.95 --min-p 0.0 --penalty 1.15 --seed 42` или `--mirostat 2 --tau 5 --eta 0.1` (mirostat v2 вместо top-k/top-p). Грамматика: `--grammar json` (любое JSON-значение) или `--grammar json-object` (корень — объект `{...}`) — на каждом шаге маскируются токены, чьи байты нарушают RFC 8259; генерация останавливается, когда значение достроено.
 `--temp 0` — жадная генерация. Потоки: `VULPES_THREADS=4` (по умолчанию все доступные, до 32; мелкие матрицы сами остаются на одном потоке).
 Обучение: `--workers 0` (авто: `min(потоки, batch)` воркеров, каждый считает свои сэмплы с однопоточными GEMM и возвращает градиенты) или `--workers 1` (один батч, GEMM параллелятся пулом потоков). Дистилляция всегда идёт через `--workers 1`.
 
@@ -168,7 +168,7 @@ cargo test -p vulpes-core --release --features native-kernels
 - `vulpes-nn` unit-тест — K после сдвига окна совпадает со свежим префиллом окна
 - `vulpes-core/tests/loss_grad.rs::masked_ce_grad` — masked CE численно, нулевой градиент на маскированных позициях
 - `vulpes-gguf` unit-тест — реальный Q5_K-блок из llama-quantize против эталона
-- `vulpes-cli` unit-тесты — разбор/экранирование JSON, инкрементальный UTF-8 декодер для SSE; `scripts/test_server.py` — сквозной smoke-тест HTTP API: non-stream, streaming (совпадает с non-stream при том же seed), 8 параллельных запросов, 400 на битый JSON
+- `vulpes-cli` unit-тесты — разбор/экранирование JSON, инкрементальный UTF-8 декодер для SSE, JSON-грамматика (валидные/невалидные последовательности байт, числа, вложенность); `scripts/test_server.py` — сквозной smoke-тест HTTP API: non-stream, streaming (совпадает с non-stream при том же seed), 8 параллельных запросов, 400 на битый JSON
 
 ## Совместимость с LLAMA / GGUF
 
@@ -188,7 +188,7 @@ cargo test -p vulpes-core --release --features native-kernels
 - Batch workers держат копию параметров на воркер (память: `workers × params × 4 байта`); для 10M модели и 4 воркеров это ~160 МБ, для 1B — уже неприемлемо без ZeRO-подобного шаринга
 - Токенизатор: тренер инкрементальный (5 МБ / 40K уникальных слов / 4096 vocab: 7.6 с → 3.5 с, результат идентичен); энкодер 0.8–1.0 с → 0.28 с на 5 МБ (18 МБ/с), вывод бит-в-бит; `--tokens` грузит готовые id, но без SFT-маски и специальных токенов
 - Датасет хранит плоский поток токенов в RAM (4 байта/токен; 100M токенов ≈ 400 МБ), окна — срезы без копий; mmap/стриминг с диска для корпусов больше RAM не сделан
-- Mirostat v2 доступен в CLI-генерации (`--mirostat 2`), в HTTP-сервере пока только top-k/top-p/min-p; грамматик нет
+- Mirostat v2 и JSON-грамматика доступны в CLI-генерации и чате (`--mirostat 2`, `--grammar json|json-object`); в HTTP-сервере только top-k/top-p/min-p, грамматик нет; грамматика только JSON, без произвольных CFG
 - Кэш RoPE-таблиц растёт геометрически до максимально использованной позиции; для очень длинных контекстов (32K+) таблица занимает ~16 МБ на `(base, head_dim)`
 - Экспорт: F32/F16/Q8_0/Q4_0/Q4_K/Q6_K; K-кванты пишутся для тензоров с длиной строки, кратной 256 (иначе F16), нормы всегда F32; квантователи Q4_K/Q6_K — собственная реализация (не побитово как в llama-quantize), де-квант совпадает с эталоном бит-в-бит; `gemm_tn` в native-режиме однопоточный
 - Resume в `train` продолжает LR-расписание с нуля (warmup и steps — параметры нового запуска), состояние AdamW (m, v, шаг) сохраняется в `<out>.opt` и подхватывается автоматически

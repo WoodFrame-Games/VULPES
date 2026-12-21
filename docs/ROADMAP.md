@@ -48,7 +48,8 @@
 - [x] Экспорт Q4_K и Q6_K из VULPES (`--quant q4_k|q6_k`): упаковка scales/mins, нибблов и 6-битных кодов; проверено эталонным `gguf` и `llama-cli`
 - [x] Mirostat v2 (`--mirostat 2 --tau --eta`), отдельный `Mirostat`/`Sampler` в `vulpes-nn`, тесты
 - [x] `vulpes eval` (val loss / ppl для `.vpm` и `.gguf`, свой `--ctx`); плоский датасет: окна — срезы без копий
-- [ ] Грамматики/constrained decoding
+- [x] Грамматика JSON для constrained decoding (`--grammar json|json-object`): инкрементальный валидатор RFC 8259, маскирование логитов по байтам токенов, остановка на достроенном значении; юнит-тесты
+- [ ] Произвольные грамматики (GBNF/CFG) и грамматика в HTTP-сервере
 - [ ] Метрики качества шире val loss (бенчмарки, проверочные генерации)
 - [ ] mmap/стриминг корпусов больше RAM
 
