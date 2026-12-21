@@ -41,16 +41,17 @@
 параметров (dim 384, 4 слоя, ffn 1024, ctx 128), 500 шагов за **313 с**, loss 6.90 → **5.93**.
 Генерация даёт кириллицу и обрывки энциклопедического стиля («Он родился в России…»), но не связный
 текст — 0.85 эпохи на 606k токенов мало; для осмысленных продолжений нужны десятки миллионов токенов.
-Экспорт F16 (16.36 МБ) и Q8_0 (8.81 МБ): `llama-cli` и Minerva читают, `check_dequant` — 0.000000.
+Экспорт F16 (16.36 МБ) и Q8_0 (8.81 МБ): `llama-cli` и Minerva читают, `cargo test -p vulpes-gguf` подтверждает декодирование квантов.
 
 ### Дистилляция TinyStories у Qwen3-4B (Minerva-корпус)
 
-См. `docs/EXPERIMENT_DISTILL.md`: учитель Qwen3-4B-Q4_K_M (llama-server, ctx 2048, f16, b=2048/2048,
-t=8, gpu=0, mmap) нагенерировал 756 историй / 302 266 токенов (~107 tok/s, peak RSS ~2.9 ГБ);
-ученик 4.20M (dim 256, 4 слоя, ffn 768, ctx 384, vocab 4096) обучен 650 шагов за 311 с (SFT-маска,
-лосс по completion учителя): train loss 3.26, val loss 3.85 (ppl 47). Отвечает по-английски в стиле
-TinyStories («Once upon a time…» → «She lived very kind and started a little village…»), но логика
-плывёт; как чат-ассистент не работает. Экспорт Q4_K 2.50 МБ — llama.cpp и Minerva читают.
+См. `docs/EXPERIMENT_DISTILL.md`: учитель Qwen3-4B-Q4_K_M запускается только через Minerva
+(`python -m minerva.cli serve`, флаги планировщика Minerva), корпус историй генерирует `vulpes corpus gen`
+(на Rust, возобновляемый, параллельный); нагенерировано 756 историй / 302 266 токенов (~107 tok/s на GPU,
+peak RSS ~2.9 ГБ); ученик 4.20M (dim 256, 4 слоя, ffn 768, ctx 384, vocab 4096) обучен 650 шагов за
+311 с (SFT-маска, лосс по completion учителя): train loss 3.26, val loss 3.85 (ppl 47). Отвечает
+по-английски в стиле TinyStories («Once upon a time…» → «She lived very kind and started a little
+village…»), но логика плывёт; как чат-ассистент не работает. Экспорт Q4_K 2.50 МБ — llama.cpp и Minerva читают.
 
 ### Скорость инференса (`vulpes bench`, tiny 0.52M, ctx 128)
 
@@ -103,7 +104,7 @@ C:\Work\llama.cpp\build\bin\llama-cli.exe -m models\tiny-ru.gguf -p "Приве�
 
 # 7. HTTP-сервер с OpenAI-совместимым API (по умолчанию 127.0.0.1:8080)
 .\target\release\vulpes.exe serve --model models\tiny-ru.vpm --tokenizer models\ru.vbt --port 8080
-python scripts\test_server.py http://127.0.0.1:8080
+.\target\release\vulpes.exe test-server http://127.0.0.1:8080
 ```
 
 Пример запроса к серверу:
@@ -146,14 +147,36 @@ cargo build --release -p vulpes-cli --features vulpes-core/native-kernels
 
 `build.rs` ищет `clang`/`gcc` и `ar` в PATH, затем в `C:\msys64` (или `VULPES_CC`/`VULPES_AR`). `gemm_nn` идёт через `asm/matmul_avx2.S` (Win64 ABI), `gemm_nt`/`gemm_tn` — через C с AVX2+FMA. Без фичи — чистый Rust с AVX2-intrinsics. Обе ветки проверяются `tests/simd.rs`; замер на tiny-модели: 8483 против 8135 tok/s (Rust-путь).
 
+### Данные и корпус (всё на Rust, без Python-скриптов)
+
+```powershell
+# начала историй из TinyStories как промпты для учителя: {"prompt": "..."} на строку
+vulpes corpus prompts --train C:\Work\Minerva\training\data\TinyStoriesV2-GPT4-train.txt --out prompts.jsonl --limit 200000
+# генерация корпуса учителя: Minerva сама поднимает и останавливает учителя (python -m minerva.cli serve)
+vulpes corpus gen --prompts C:\Work\Minerva\training\data\prompts.jsonl `
+  --out C:\Work\Minerva\training\data\teacher_qwen3_4b.jsonl --target-tokens 1000000 --workers 2 `
+  --minerva-dir C:\Work\Minerva --teacher-model C:\Work\gguf\Qwen3-4B-Q4_K_M.gguf `
+  --llama-bin-dir C:\Work\llama.cpp\build-vulkan\bin --ctx 2048 --threads 8 --port 8091
+# jsonl учителя -> SFT-файлы ученика (U:/A:, последние N историй — валидация)
+vulpes corpus chat --teacher C:\Work\Minerva\training\data\teacher_qwen3_4b.jsonl `
+  --train-out models\teacher_train.txt --val-out models\teacher_val.txt --val-count 40
+# русская Википедия через HF datasets-server (HTTPS через системный curl)
+vulpes corpus fetch-ru --mb 2.0 --out models\corpus_ru.txt
+```
+
+`corpus gen` возобновляемый (уже готовые промпты пропускаются), пишет каждую строку сразу, ждёт
+`/health` при недоступном учителе и перезапрошивает промпт после ошибки; Ctrl+C останавливает и
+сохраняет прогресс. Учителя можно поднять и отдельно через `minerva serve`, тогда вместо
+`--minerva-dir/--teacher-model` передайте `--url http://127.0.0.1:8091`.
+
 ### Проверка GGUF
 
 ```powershell
 # типы тензоров и метаданные
 vulpes inspect --model models\tiny-ru-Q4_K_M.gguf
 
-# побитовое сравнение де-кванта с эталонным Python-пакетом gguf (нужен pip install gguf numpy)
-python scripts\check_dequant.py target\release\vulpes.exe models\qtest-Q4_K_M.gguf models\qtest-Q2_K.gguf models\qtest-Q3_K_M.gguf models\qtest-Q5_K_M.gguf models\qtest-Q6_K.gguf
+# roundtrip и эталонные блоки квантов (Q4_K/Q6_K/C-совместимость)
+cargo test -p vulpes-gguf
 ```
 
 ## Структура
@@ -166,12 +189,13 @@ crates/
   vulpes-gguf/       GGUF reader/writer, K-кванты, llama.cpp-метаданные
   vulpes-data/       датасеты и батчи
   vulpes-train/      AdamW, цикл обучения, дистилляция
+  vulpes-corpus/     HTTP-клиент, JSON, prompts/gen/chat/fetch-ru, запуск учителя через Minerva
   vulpes-cli/        бинарь vulpes
 csrc/                C-ядра
 asm/                 x86-64 ассемблер
 configs/             конфиги модели и обучения
 data/                русский корпус
-scripts/             pipeline.ps1, check_dequant.py
+scripts/             pipeline.ps1
 ```
 
 ## Тесты
@@ -198,7 +222,8 @@ cargo test -p vulpes-core --release --features native-kernels
 - `vulpes-nn` unit-тест — K после сдвига окна совпадает со свежим префиллом окна
 - `vulpes-core/tests/loss_grad.rs::masked_ce_grad` — masked CE численно, нулевой градиент на маскированных позициях
 - `vulpes-gguf` unit-тест — реальный Q5_K-блок из llama-quantize против эталона
-- `vulpes-cli` unit-тесты — разбор/экранирование JSON, инкрементальный UTF-8 декодер для SSE, JSON-грамматика (валидные/невалидные последовательности байт, числа, вложенность); `scripts/test_server.py` — сквозной smoke-тест HTTP API: non-stream, streaming (совпадает с non-stream при том же seed), 8 параллельных запросов, 400 на битый JSON
+- `vulpes-cli` unit-тесты — разбор/экранирование JSON, инкрементальный UTF-8 декодер для SSE, JSON-грамматика (валидные/невалидные последовательности байт, числа, вложенность); `vulpes test-server http://127.0.0.1:8080` — сквозной smoke-тест HTTP API: non-stream, streaming (совпадает с non-stream при том же seed), 8 параллельных запросов, 400 на битый JSON
+- `vulpes-corpus` unit-тесты — JSON-парсер/экранирование, HTTP-клиент (Content-Length и chunked), правила первых предложений и дедупликация промптов, конвертация teacher jsonl → U:/A: с val-хвостом, генератор корпуса против mock-сервера Minerva (resume, target-tokens, параллельные воркеры, повтор при недоступном учителе)
 
 ## Совместимость с LLAMA / GGUF
 

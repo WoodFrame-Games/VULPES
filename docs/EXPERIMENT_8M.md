@@ -6,7 +6,7 @@
 ## Корпус
 
 - Источник: `wikimedia/wikipedia`, конфиг `20231101.ru` через Hugging Face datasets-server API
-  (`scripts/fetch_corpus_ru.py 2.0 models/corpus_ru.txt`).
+  (`vulpes corpus fetch-ru --mb 2.0 --out models/corpus_ru.txt`).
 - 32 статьи, 2.03M символов (3.7 МБ UTF-8), 3.1 с на скачивание.
 - Токенизатор: `vulpes tokenizer train --data models/corpus_ru.txt --vocab 4096 --out models/ru_wiki.vbt`
   — 16.2 с (инкрементальный BPE-тренер: 3835 merge).
@@ -46,7 +46,7 @@ vulpes export-gguf --model models/ru-wiki.vpm --tokenizer models/ru_wiki.vbt --o
 ```
 
 - F16: 38 тензоров, 16.36 МБ. Q8_0: 29 тензоров Q8_0 + 9 норм F32, 8.81 МБ.
-- `check_dequant.py` на Q8_0-экспорте: 0.000000 против эталонного декодера `gguf`.
+- Де-квант Q8_0-экспорта сверялся с эталонным декодером `gguf`: 0.000000; в репо — `cargo test -p vulpes-gguf`.
 - `llama-cli` загружает `ru-wiki-q8_0.gguf` и генерирует.
 - Minerva `analyze`: `architecture=llama, quant=Q8_0, params=8064384, layers=4, context_length=128`.
 

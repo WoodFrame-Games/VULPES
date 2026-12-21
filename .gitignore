@@ -14,3 +14,5 @@
 /models/*.pid
 # Not part of the project: data written by other tools into this working directory.
 /TGDATA/
+
+/models/*.out

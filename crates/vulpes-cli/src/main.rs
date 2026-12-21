@@ -47,7 +47,7 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::exit;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use vulpes_core::{Ctx, Rng};
 use vulpes_data::Dataset;
@@ -73,6 +73,8 @@ fn main() {
         "inspect" => inspect_cmd(&argv[1..]),
         "eval" => eval_cmd(&argv[1..]),
         "bench" => bench_cmd(&argv[1..]),
+        "corpus" => corpus_cmd(&argv[1..]),
+        "test-server" => test_server_cmd(&argv[1..]),
         "dump-tensor" => dump_tensor_cmd(&argv[1..]),
         "help" | "--help" | "-h" => help(),
         other => die(format!("unknown command '{}' (try: vulpes help)", other)),
@@ -157,6 +159,14 @@ fn help() {
   vulpes inspect --model models/tiny-ru.gguf
   vulpes eval    --model models/tiny-ru.vpm --tokenizer models/ru.vbt --val-data data/ru_val.txt
   vulpes bench   --model models/tiny-ru.vpm --tokenizer models/ru.vbt [--tokens 64]   (prefill/decode tok/s)
+  vulpes corpus prompts --train TinyStories.txt --out prompts.jsonl [--limit 200000]
+  vulpes corpus gen --prompts prompts.jsonl --out teacher.jsonl --target-tokens 5000000 --workers 2 \
+      --minerva-dir C:\Work\Minerva --teacher-model C:\Work\gguf\teacher.gguf \
+      --llama-bin-dir C:\Work\llama.cpp\build-vulkan\bin [--ctx 2048] [--port 8091] [--threads 8]
+  vulpes corpus chat --teacher teacher.jsonl --train-out models/teacher_train.txt \
+      --val-out models/teacher_val.txt --val-count 40
+  vulpes corpus fetch-ru --mb 2.0 --out models/corpus_ru.txt
+  vulpes test-server [base_url]  (HTTP API smoke test for a running `vulpes serve`)
 
 Model shape comes from flags or --config <k=v file>:
   --dim 256 --layers 4 --heads 8 --kv-heads 4 --ffn 704 --ctx 256
@@ -416,6 +426,162 @@ fn write_train_log(path: &str, rep: &TrainReport) {
     }
     if let Err(e) = std::fs::write(path, s) {
         die(format!("log {}: {}", path, e));
+    }
+}
+
+fn corpus_cmd(argv: &[String]) {
+    let Some(sub) = argv.first().map(|s| s.as_str()) else {
+        die("usage: vulpes corpus prompts|gen|chat|fetch-ru ...".into());
+    };
+    let a = Args::parse(&argv[1..]);
+    match sub {
+        "prompts" => {
+            let train = a.req("train");
+            let out = a.get("out").unwrap_or("models/prompts.jsonl").to_string();
+            let limit = a.u("limit", 200_000);
+            match vulpes_corpus::extract_prompts(Path::new(&train), Path::new(&out), limit) {
+                Ok(st) => eprintln!("stories in file: {}, prompts written: {} -> {}", st.stories, st.written, out),
+                Err(e) => die(e),
+            }
+        }
+        "chat" => {
+            let src = a
+                .get("teacher")
+                .unwrap_or(r"C:\Work\Minerva\training\data\teacher_qwen3_4b.jsonl")
+                .to_string();
+            let train_out = a.get("train-out").unwrap_or("models/teacher_train.txt").to_string();
+            let val_out = a.get("val-out").unwrap_or("models/teacher_val.txt").to_string();
+            let n_val = a.u("val-count", 40);
+            match vulpes_corpus::teacher_to_chat(Path::new(&src), Path::new(&train_out), Path::new(&val_out), n_val) {
+                Ok(st) => eprintln!(
+                    "stories {} (train {}, val {}), {:.2}M chars -> {}, {}",
+                    st.stories,
+                    st.train,
+                    st.val,
+                    st.chars as f64 / 1e6,
+                    train_out,
+                    val_out
+                ),
+                Err(e) => die(e),
+            }
+        }
+        "gen" => corpus_gen_cmd(&a),
+        "fetch-ru" => {
+            let mb: f64 = a
+                .get("mb")
+                .and_then(|s| s.parse().ok())
+                .or_else(|| a.pos.first().and_then(|s| s.parse().ok()))
+                .unwrap_or(2.0);
+            let out = a
+                .get("out")
+                .map(|s| s.to_string())
+                .or_else(|| a.pos.get(1).cloned())
+                .unwrap_or_else(|| "models/corpus_ru.txt".into());
+            match vulpes_corpus::fetch_ru_corpus(mb, Path::new(&out)) {
+                Ok(st) => eprintln!(
+                    "wrote {}: {} articles, {:.2} MB ({} bytes)",
+                    out,
+                    st.articles,
+                    st.chars as f64 / 1e6,
+                    st.bytes
+                ),
+                Err(e) => die(e),
+            }
+        }
+        other => die(format!("unknown corpus subcommand '{}' (try: prompts, gen, chat, fetch-ru)", other)),
+    }
+}
+
+fn corpus_gen_cmd(a: &Args) {
+    let host = a.get("host").unwrap_or("127.0.0.1").to_string();
+    let port = a.u("port", 8091) as u16;
+    let prompts = a.req("prompts");
+    let out = a.req("out");
+    let mut cfg = vulpes_corpus::GenConfig {
+        prompts: PathBuf::from(&prompts),
+        out: PathBuf::from(&out),
+        target_tokens: a.u("target-tokens", 50_000_000) as u64,
+        workers: a.u("workers", 2),
+        max_tokens: a.u("max-tokens", 400),
+        temperature: a.f("temperature", 0.8),
+        top_p: a.f("top-p", 0.95),
+        model_name: a.get("model-name").unwrap_or("qwen3").to_string(),
+        log_every: a.u("log-every", 200),
+        ..Default::default()
+    };
+    if let Some(s) = a.get("stop") {
+        cfg.stop = s.split(',').map(|x| x.to_string()).collect();
+    }
+    let mut teacher: Option<vulpes_corpus::MinervaServe> = None;
+    if let Some(dir) = a.get("minerva-dir") {
+        let dir = PathBuf::from(dir);
+        if !vulpes_corpus::is_minerva_dir(&dir) {
+            die(format!("not a Minerva checkout (missing minerva/cli.py): {}", dir.display()));
+        }
+        let model = PathBuf::from(a.req("teacher-model"));
+        let log = a
+            .get("minerva-log")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(format!("{}.minerva.log", out)));
+        let mcfg = vulpes_corpus::MinervaConfig {
+            dir: dir.clone(),
+            python: a.get("python").unwrap_or("python").to_string(),
+            model,
+            host: host.clone(),
+            port,
+            ctx: a.u("ctx", 2048),
+            threads: a.get("threads").and_then(|s| s.parse().ok()),
+            bin_dir: a.get("llama-bin-dir").map(PathBuf::from),
+            log_path: if a.has("no-minerva-log") { None } else { Some(log) },
+        };
+        eprintln!("[minerva] launching teacher through Minerva ({} -m minerva.cli serve)", mcfg.python);
+        let mut srv = vulpes_corpus::MinervaServe::spawn(&mcfg).unwrap_or_else(|e| die(e));
+        srv.wait_healthy(Duration::from_secs(a.u("ready-timeout", 180) as u64))
+            .unwrap_or_else(|e| die(e));
+        eprintln!("[minerva] teacher ready at {}", srv.url);
+        cfg.url = srv.url.clone();
+        teacher = Some(srv);
+    } else if let Some(u) = a.get("url") {
+        cfg.url = u.to_string();
+    } else {
+        cfg.url = format!("http://{}:{}", host, port);
+    }
+    ctrlc::install();
+    let res = vulpes_corpus::generate(&cfg);
+    ctrlc::uninstall();
+    if let Some(mut s) = teacher.take() {
+        eprintln!("[minerva] stopping teacher");
+        s.stop();
+    }
+    match res {
+        Ok(rep) => {
+            eprintln!(
+                "done: {} new prompts, {} tokens ({} total) in {:.0}s ({:.1} t/s), failed={}",
+                rep.new_prompts,
+                vulpes_corpus::commas(rep.new_tokens),
+                vulpes_corpus::commas(rep.total_tokens),
+                rep.seconds,
+                rep.new_tokens as f32 / rep.seconds.max(1e-6),
+                rep.failed
+            );
+            if rep.interrupted {
+                eprintln!("interrupted — rerun the same command to resume (completed prompts are skipped)");
+            }
+        }
+        Err(e) => die(e),
+    }
+}
+
+fn test_server_cmd(argv: &[String]) {
+    let a = Args::parse(argv);
+    let base = a
+        .pos
+        .first()
+        .cloned()
+        .or_else(|| a.get("url").map(|s| s.to_string()))
+        .unwrap_or_else(|| "http://127.0.0.1:8080".into());
+    if let Err(e) = vulpes_corpus::run_server_smoke(&base) {
+        die(e);
     }
 }
 

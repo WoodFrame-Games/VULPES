@@ -37,14 +37,14 @@
 - [ ] Датасеты в формате plain text / JSONL
 - [x] Первый прогон на реальном русском корпусе: 8.06M модель (dim 384, 4 слоя, ffn 1024, ctx 128), 606k токенов русской Википедии, 500 шагов за 313 с, loss 6.90 → 5.93; F16/Q8_0 GGUF читают llama.cpp и Minerva (`docs/EXPERIMENT_8M.md`)
 - [x] Надёжное прерывание/продолжение обучения: `--save-every N`, Ctrl+C (достройка шага + сохранение), `VULPESO2`-состояние (AdamW m/v/t + `sched_step` + RNG), атомарная запись `.vpm`/`.opt`, resume и для `distill`; тест на точное совпадение с непрерывным прогоном
-- [x] Дистилляция TinyStories: учитель Qwen3-4B-Q4_K_M через Minerva `distill_gen.py` (756 историй, 302 266 токенов), ученик 4.20M (650 шагов, 311 с, val ppl 47), Q4_K GGUF 2.50 МБ, проверено llama.cpp и Minerva (`docs/EXPERIMENT_DISTILL.md`)
+- [x] Дистилляция TinyStories: учитель Qwen3-4B-Q4_K_M через Minerva (Rust `vulpes corpus gen`, учитель запускается `minerva serve`) (756 историй, 302 266 токенов), ученик 4.20M (650 шагов, 311 с, val ppl 47), Q4_K GGUF 2.50 МБ, проверено llama.cpp и Minerva (`docs/EXPERIMENT_DISTILL.md`)
 - [ ] KL-дистилляция с общим токенизатором для больших учителей (сейчас sequence-level на корпусе учителя)
 
 ## v0.4 — дистилляция и инференс (частично сделано)
 - [x] K-кванты в GGUF reader: Q2_K, Q3_K, Q4_K, Q5_K, Q6_K (+ Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/BF16)
-- [x] Сверка де-кванта с эталоном (`scripts/check_dequant.py`), бит-в-бит
+- [x] Сверка де-кванта с эталоном (Python `gguf`, 0.000000; в репо — roundtrip/эталонные тесты `vulpes-gguf`)
 - [x] Дистилляция из K-квантованного учителя; авто-ограничение ctx по учителю
-- [x] Экспорт Q8_0/Q4_0 в GGUF (`--quant`, нормы F32); проверено llama.cpp и `check_dequant.py`
+- [x] Экспорт Q8_0/Q4_0 в GGUF (`--quant`, нормы F32); проверено llama.cpp и сверкой с эталонным декодером `gguf`
 - [x] HTTP-сервер OpenAI API (`vulpes serve`): chat/completions, completions, models, health
 - [x] SSE-стриминг (`stream: true`) и параллельные соединения (поток на запрос; пул GEMM безопасен для конкурентных вызовов)
 - [x] Потоковое чтение GGUF с диска (файл не грузится целиком) + передача тензоров в `Ctx` без клона (`from_tensor_map_owned`)

@@ -15,3 +15,4 @@ vulpes-nn = { path = "../vulpes-nn" }
 vulpes-gguf = { path = "../vulpes-gguf" }
 vulpes-data = { path = "../vulpes-data" }
 vulpes-train = { path = "../vulpes-train" }
+vulpes-corpus = { path = "../vulpes-corpus" }
