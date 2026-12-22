@@ -74,7 +74,7 @@ fn fetch_rows(cfg: &HfConfig, offset: usize, length: usize) -> Result<Vec<String
     let mut last_err = String::new();
     for attempt in 0..6 {
         if attempt > 0 {
-            std::thread::sleep(std::time::Duration::from_secs(2 * attempt as u64));
+            std::thread::sleep(std::time::Duration::from_secs(5 * attempt as u64));
         }
         let body = match curl_get(&url) {
             Ok(b) => b,
@@ -134,7 +134,7 @@ pub fn fetch_hf(cfg: &HfConfig) -> Result<HfStats, String> {
     while size < target {
         // Pace requests: datasets-server rate-limits bursts with HTML error pages.
         if req > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(250));
+            std::thread::sleep(std::time::Duration::from_millis(900));
         }
         let texts = fetch_rows(cfg, offset, batch)?;
         req += 1;
