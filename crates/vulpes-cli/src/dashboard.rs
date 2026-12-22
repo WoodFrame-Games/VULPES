@@ -409,7 +409,22 @@ fn parse_log(path: &Path) -> LogInfo {
     let text = String::from_utf8_lossy(&bytes);
     let mut series: BTreeMap<u64, Row> = BTreeMap::new();
     let mut done = false;
-    let mut cur_target: Option<u64> = None;
+    // If several runs got mixed into one log (different `step N/target`), show the
+    // run with the largest target (e.g. base 8M /7000 over an SFT /200 run).
+    let mut max_target: u64 = 0;
+    for raw in text.lines() {
+        let toks: Vec<&str> = raw.split_whitespace().collect();
+        if toks.first() == Some(&"step") && toks.len() >= 2 {
+            if let Some((_, b)) = toks[1].split_once('/') {
+                if let Ok(tg) = b.parse::<u64>() {
+                    if tg > max_target {
+                        max_target = tg;
+                    }
+                }
+            }
+        }
+    }
+    let mut in_target = true;
     for raw in text.lines() {
         let line = raw.trim_end_matches(['\r', '\n']);
         let t = line.trim();
@@ -426,7 +441,6 @@ fn parse_log(path: &Path) -> LogInfo {
                 info.val_ppl = None;
                 info.last_checkpoint = None;
                 done = false;
-                cur_target = None;
             }
         }
         let toks: Vec<&str> = t.split_whitespace().collect();
@@ -434,18 +448,11 @@ fn parse_log(path: &Path) -> LogInfo {
             if first == "step" && toks.len() >= 10 {
                 if let Some((a, b)) = toks[1].split_once('/') {
                     if let (Ok(step), Ok(target)) = (a.parse::<u64>(), b.parse::<u64>()) {
-                        // A different target means another run got mixed into this log
-                        // (e.g. an SFT run appended to a base-training log): start fresh.
-                        if cur_target.is_some() && cur_target != Some(target) {
-                            series.clear();
-                            info.steps.clear();
-                            info.val_step = None;
-                            info.val_loss = None;
-                            info.val_ppl = None;
-                            info.last_checkpoint = None;
-                            done = false;
+                        if max_target > 0 && target != max_target {
+                            in_target = false;
+                            continue;
                         }
-                        cur_target = Some(target);
+                        in_target = true;
                         let loss = token_after(&toks, "loss").and_then(|s| s.parse::<f64>().ok());
                         let ppl = token_after(&toks, "ppl").and_then(|s| s.parse::<f64>().ok());
                         let lr = token_after(&toks, "lr").and_then(|s| s.parse::<f64>().ok());
@@ -480,7 +487,7 @@ fn parse_log(path: &Path) -> LogInfo {
                         }
                     }
                 }
-            } else if first == "val" && toks.len() >= 6 {
+            } else if in_target && first == "val" && toks.len() >= 6 {
                 if let Ok(vstep) = toks[1].parse::<u64>() {
                     let vloss = token_after(&toks, "loss").and_then(|s| s.parse::<f64>().ok());
                     let vppl = token_after(&toks, "ppl").and_then(|s| s.parse::<f64>().ok());
@@ -491,13 +498,13 @@ fn parse_log(path: &Path) -> LogInfo {
                         series.entry(vstep).and_modify(|r| r.3 = Some(v)).or_insert((vstep, None, None, Some(v)));
                     }
                 }
-            } else if t.starts_with("checkpoint: step ") {
+            } else if in_target && t.starts_with("checkpoint: step ") {
                 if let Some(step) = toks.get(2).and_then(|s| s.parse::<u64>().ok()) {
                     info.last_checkpoint = Some(step);
                 }
-            } else if t.starts_with("done:") {
+            } else if in_target && t.starts_with("done:") {
                 done = true;
-            } else if t.starts_with("interrupted") {
+            } else if in_target && t.starts_with("interrupted") {
                 done = true;
             }
         }
