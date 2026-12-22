@@ -203,9 +203,29 @@ fn parse_log(path: &Path) -> LogInfo {
         tail = tail.split_off(tail.len() - 60);
     }
     info.tail = tail;
+    // The training log is written once per `log_every` steps (e.g. every ~90 s),
+    // so "fresh" means within ~2 intervals between log lines, not a fixed 15 s.
+    let interval = if info.steps.len() >= 2 {
+        let a = info.steps[info.steps.len() - 2];
+        let b = info.steps[info.steps.len() - 1];
+        if b.0 > a.0 && b.1 > a.1 {
+            Some(b.1 - a.1)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let stale_after = match interval {
+        Some(dt) => (dt * 1.8 + 10.0).max(25.0),
+        None => 240.0,
+    };
     info.status = if done {
         "done"
-    } else if info.exists && info.age_s < 15.0 && !info.rows.is_empty() {
+    } else if info.exists && info.rows.is_empty() {
+        // started (model/data lines) but the first step line is not written yet
+        if info.age_s < 240.0 { "running" } else { "idle" }
+    } else if info.exists && info.age_s < stale_after {
         "running"
     } else if info.exists {
         "idle"
