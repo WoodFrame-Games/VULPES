@@ -134,8 +134,8 @@ pub fn build_ru_sft_prompts(count: usize) -> Vec<String> {
     let mut why_i = 0usize;
     let mut if_i = 0usize;
     let mut round = 0usize;
-    // 13 categories, no arithmetic: stories, explanations, words, advice, how-to,
-    // comparisons, what-if, why, descriptions, facts, riddles.
+    // 14 categories, no arithmetic: stories, explanations, words, advice, how-to,
+    // comparisons, what-if, why, descriptions, facts, riddles, word+topic combos.
     while out.len() < count && round < count * 60 {
         let t = TOPICS[(lcg(&mut rng) as usize) % TOPICS.len()];
         let w = WORDS[(lcg(&mut rng) as usize) % WORDS.len()];
@@ -147,7 +147,7 @@ pub fn build_ru_sft_prompts(count: usize) -> Vec<String> {
         let why = WHY[why_i % WHY.len()];
         let whatif = WHATIF[if_i % WHATIF.len()];
         let variant = (lcg(&mut rng) % 8) as usize;
-        match round % 13 {
+        match round % 14 {
             0 => {
                 let s = match variant % 8 {
                     0 => format!("Придумай короткую детскую историю про {}.", hero),
@@ -247,12 +247,21 @@ pub fn build_ru_sft_prompts(count: usize) -> Vec<String> {
                 };
                 push(s, &mut out, &mut seen);
             }
-            _ => {
+            12 => {
                 let s = match variant % 4 {
                     0 => format!("Придумай простую загадку про «{}» и напиши отгадку.", t),
                     1 => format!("Загадай загадку про «{}» и объясни отгадку.", t),
                     2 => format!("Придумай загадку, ответ на которую — «{}».", t),
                     _ => format!("Придумай маленькое четверостишие про «{}».", t),
+                };
+                push(s, &mut out, &mut seen);
+            }
+            _ => {
+                let s = match variant % 4 {
+                    0 => format!("Придумай одно простое предложение, используя слова «{}» и «{}».", w, t),
+                    1 => format!("Придумай короткую историю из 3–4 предложений, в которой встречаются слова «{}» и «{}».", w, t),
+                    2 => format!("Задай вопрос со словами «{}» и «{}» и сам ответь на него.", w, t),
+                    _ => format!("Объясни, как связаны слова «{}» и «{}», в двух-трёх предложениях.", w, t),
                 };
                 push(s, &mut out, &mut seen);
             }
@@ -292,12 +301,13 @@ mod tests {
 
     #[test]
     fn builds_unique_prompts_without_arithmetic() {
-        let p = build_ru_sft_prompts(300);
-        assert_eq!(p.len(), 300);
+        let p = build_ru_sft_prompts(6000);
+        assert_eq!(p.len(), 6000);
         let uniq: HashSet<&String> = p.iter().collect();
-        assert_eq!(uniq.len(), 300);
+        assert_eq!(uniq.len(), 6000);
         assert!(p.iter().any(|s| s.contains("Придумай короткую детскую историю")));
         assert!(p.iter().any(|s| s.contains("Что произойдёт, если")));
+        assert!(p.iter().any(|s| s.contains("используя слова")));
         assert!(!p.iter().any(|s| s.contains("Сколько будет") || s.contains("конфет")));
     }
 }
