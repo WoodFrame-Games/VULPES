@@ -99,7 +99,7 @@ fn dechunk(raw: &[u8]) -> Result<(Vec<u8>, usize, bool), String> {
     }
 }
 
-fn request(method: &str, url: &str, body: Option<&str>, timeout: Duration) -> Result<Response, String> {
+fn request(method: &str, url: &str, body: Option<&str>, bearer: Option<&str>, timeout: Duration) -> Result<Response, String> {
     let u = parse_url(url)?;
     let addr = (u.host.as_str(), u.port);
     let mut stream = TcpStream::connect(addr).map_err(|e| format!("connect {}:{}: {}", u.host, u.port, e))?;
@@ -109,6 +109,11 @@ fn request(method: &str, url: &str, body: Option<&str>, timeout: Duration) -> Re
         "{} {} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: vulpes/0.1\r\nAccept: */*\r\nConnection: close\r\n",
         method, u.path, u.host, u.port
     );
+    if let Some(key) = bearer {
+        head.push_str("Authorization: Bearer ");
+        head.push_str(key);
+        head.push_str("\r\n");
+    }
     if let Some(b) = body {
         head.push_str("Content-Type: application/json\r\n");
         head.push_str(&format!("Content-Length: {}\r\n", b.len()));
@@ -204,11 +209,17 @@ fn parse_head(head: &[u8]) -> Result<(u16, Vec<(String, String)>), String> {
 }
 
 pub fn get(url: &str, timeout: Duration) -> Result<Response, String> {
-    request("GET", url, None, timeout)
+    request("GET", url, None, None, timeout)
 }
 
 pub fn post_json(url: &str, body: &str, timeout: Duration) -> Result<Response, String> {
-    request("POST", url, Some(body), timeout)
+    request("POST", url, Some(body), None, timeout)
+}
+
+/// POST JSON with an optional `Authorization: Bearer <key>` header (remote
+/// OpenAI-compatible teachers).
+pub fn post_json_auth(url: &str, body: &str, bearer: Option<&str>, timeout: Duration) -> Result<Response, String> {
+    request("POST", url, Some(body), bearer, timeout)
 }
 
 #[cfg(test)]

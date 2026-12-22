@@ -37,6 +37,17 @@ pub struct GenConfig {
     /// phone served through Minerva. They share the same prompt queue; every
     /// output line is tagged with its `source` URL.
     pub extra_urls: Vec<(String, usize)>,
+    /// Remote teacher mode: use `/chat/completions` (OpenAI chat) instead of
+    /// legacy text `/completions`, with system + template messages.
+    pub chat: bool,
+    /// Optional bearer token for remote APIs (`Authorization: Bearer ...`).
+    pub api_key: Option<String>,
+    pub system_prompt: Option<String>,
+    /// User message template; `{prompt}` is replaced with the story opening.
+    pub user_template: String,
+    /// Reject chat completions shorter than this many characters (degenerate).
+    pub min_chars: usize,
+    pub retries: usize,
 }
 
 impl Default for GenConfig {
@@ -56,6 +67,12 @@ impl Default for GenConfig {
             request_timeout: Duration::from_secs(900),
             retry_delay: Duration::from_secs(2),
             extra_urls: Vec::new(),
+            chat: false,
+            api_key: None,
+            system_prompt: None,
+            user_template: "Continue the story that begins: {prompt}".into(),
+            min_chars: 80,
+            retries: 4,
         }
     }
 }
@@ -163,48 +180,94 @@ fn sleep_or_stop(shared: &Shared, total: Duration) -> bool {
     }
 }
 
-fn parse_completion(text: &str) -> Option<Rec> {
+fn endpoint_url(base_url: &str, chat: bool) -> String {
+    let base = base_url.trim_end_matches('/');
+    let suffix = if chat { "/chat/completions" } else { "/completions" };
+    if base.ends_with("/v1") {
+        format!("{}{}", base, suffix)
+    } else {
+        format!("{}/v1{}", base, suffix)
+    }
+}
+
+/// Parse a teacher response and clean the completion: trim, drop an echoed
+/// opening, enforce `min_chars` in chat mode, estimate tokens when the server
+/// reports none.
+fn parse_reply(text: &str, prompt: &str, cfg: &GenConfig) -> Option<Rec> {
     let j = Json::parse(text).ok()?;
     let choice = j.get("choices")?.as_arr()?.first()?;
-    let raw = choice.get("text")?.as_str()?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    let raw = if cfg.chat {
+        choice.get("message")?.get("content")?.as_str()?
+    } else {
+        choice.get("text")?.as_str()?
+    };
+    let mut cleaned = raw.trim().to_string();
+    if cfg.chat {
+        let p = prompt.trim();
+        if !p.is_empty() && cleaned.starts_with(p) {
+            cleaned = cleaned[p.len()..].trim_start().to_string();
+        }
+        if cleaned.chars().count() < cfg.min_chars {
+            return None;
+        }
+    }
+    if cleaned.is_empty() {
         return None;
     }
-    let tokens = j
+    let mut tokens = j
         .get("usage")
         .and_then(|u| u.get("completion_tokens"))
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
-    Some(Rec { completion: trimmed.to_string(), tokens })
+    if tokens == 0 {
+        tokens = ((cleaned.chars().count() as f64) / 4.0).ceil() as u64;
+    }
+    Some(Rec { completion: cleaned, tokens })
 }
 
 fn ask(cfg: &GenConfig, base_url: &str, prompt: &str, shared: &Shared) -> Option<Rec> {
     let stop = cfg.stop.iter().map(|s| quote(s)).collect::<Vec<_>>().join(",");
-    let body = format!(
-        "{{\"model\":{},\"prompt\":{},\"max_tokens\":{},\"temperature\":{},\"top_p\":{},\"stop\":[{}]}}",
-        quote(&cfg.model_name),
-        quote(prompt),
-        cfg.max_tokens,
-        cfg.temperature,
-        cfg.top_p,
-        stop
-    );
-    let url = format!("{}/v1/completions", base_url.trim_end_matches('/'));
-    let retries = 4usize;
+    let body = if cfg.chat {
+        let user = cfg.user_template.replace("{prompt}", prompt);
+        let mut msgs: Vec<String> = Vec::new();
+        if let Some(sys) = &cfg.system_prompt {
+            msgs.push(format!("{{\"role\":\"system\",\"content\":{}}}", quote(sys)));
+        }
+        msgs.push(format!("{{\"role\":\"user\",\"content\":{}}}", quote(&user)));
+        format!(
+            "{{\"model\":{},\"messages\":[{}],\"max_tokens\":{},\"temperature\":{},\"top_p\":{}}}",
+            quote(&cfg.model_name),
+            msgs.join(","),
+            cfg.max_tokens,
+            cfg.temperature,
+            cfg.top_p
+        )
+    } else {
+        format!(
+            "{{\"model\":{},\"prompt\":{},\"max_tokens\":{},\"temperature\":{},\"top_p\":{},\"stop\":[{}]}}",
+            quote(&cfg.model_name),
+            quote(prompt),
+            cfg.max_tokens,
+            cfg.temperature,
+            cfg.top_p,
+            stop
+        )
+    };
+    let url = endpoint_url(base_url, cfg.chat);
+    let retries = cfg.retries.max(1);
     for attempt in 0..retries {
         if shared.halted() || vulpes_core::stop::stop_requested() {
             return None;
         }
-        if let Ok(r) = http::post_json(&url, &body, cfg.request_timeout) {
+        if let Ok(r) = http::post_json_auth(&url, &body, cfg.api_key.as_deref(), cfg.request_timeout) {
             if r.status == 200 {
-                if let Some(rec) = parse_completion(&r.text()) {
+                if let Some(rec) = parse_reply(&r.text(), prompt, cfg) {
                     return Some(rec);
                 }
             }
         }
         if attempt + 1 < retries {
-            let delay = cfg.retry_delay.saturating_mul(attempt as u32 + 1);
+            let delay = cfg.retry_delay.saturating_mul(1u32 << attempt.min(6));
             if sleep_or_stop(shared, delay) {
                 return None;
             }
@@ -329,11 +392,12 @@ pub fn generate(cfg: &GenConfig) -> Result<GenReport, String> {
                             continue;
                         };
                         let line = format!(
-                            "{{\"prompt\": {}, \"completion\": {}, \"tokens\": {}, \"source\": {}}}\n",
+                            "{{\"prompt\": {}, \"completion\": {}, \"tokens\": {}, \"source\": {}, \"model\": {}}}\n",
                             quote(&prompt),
                             quote(&rec.completion),
                             rec.tokens,
-                            quote(&base_url)
+                            quote(&base_url),
+                            quote(&cfg.model_name)
                         );
                         {
                             let mut w = shared_ref.writer.lock().unwrap();
@@ -470,18 +534,24 @@ mod tests {
                                     let _ = sock.write_all(resp.as_bytes());
                                     return;
                                 }
-                                if first.starts_with("POST /v1/completions") {
+                                if first.starts_with("POST /v1/completions") || first.starts_with("POST /v1/chat/completions") {
                                     let text = String::from_utf8_lossy(&body).to_string();
                                     let j = Json::parse(&text).unwrap();
-                                    let prompt = j.get("prompt").unwrap().as_str().unwrap().to_string();
+                                    let chat = first.starts_with("POST /v1/chat/completions");
+                                    let (prompt, out) = if chat {
+                                        let msgs = j.get("messages").unwrap().as_arr().unwrap();
+                                        let content = msgs.last().unwrap().get("content").unwrap().as_str().unwrap();
+                                        let p = content.rsplit_once(": ").map(|(_, p)| p).unwrap_or(content).to_string();
+                                        let story = format!("{}{}", p, " She walked into the garden and found a small bird sitting on the fence. It was cold and lonely, so she took it home and gave it warm milk. The bird sang a happy song and flew away the next morning.");
+                                        (p, format!("{{\"choices\":[{{\"message\":{{\"role\":\"assistant\",\"content\":{}}}}}],\"usage\":{{\"completion_tokens\":20}}}}", quote(&story)))
+                                    } else {
+                                        let p = j.get("prompt").unwrap().as_str().unwrap().to_string();
+                                        (p.clone(), format!("{{\"choices\":[{{\"text\":\" ending for {}\"}}],\"usage\":{{\"completion_tokens\":5}}}}", p))
+                                    };
                                     req2.lock().unwrap().push(prompt.clone());
                                     if delay_ms > 0 {
                                         std::thread::sleep(Duration::from_millis(delay_ms));
                                     }
-                                    let out = format!(
-                                        "{{\"choices\":[{{\"text\":\" ending for {}\"}}],\"usage\":{{\"completion_tokens\":5}}}}",
-                                        prompt
-                                    );
                                     // chunked response to exercise the client decoder
                                     let a = &out[..out.len() / 2];
                                     let b = &out[out.len() / 2..];
@@ -689,8 +759,49 @@ mod tests {
         let body = "{\"model\":\"qwen3\",\"prompt\":\"x\",\"max_tokens\":8}";
         let r = httpc::post_json(&format!("{}/v1/completions", mock.url), body, Duration::from_secs(5)).unwrap();
         assert_eq!(r.status, 200);
-        let rec = parse_completion(&r.text()).unwrap();
+        let cfg = GenConfig::default();
+        let rec = parse_reply(&r.text(), "x", &cfg).unwrap();
         assert_eq!(rec.completion, "ending for x");
         assert_eq!(rec.tokens, 5);
+    }
+
+    #[test]
+    fn chat_mode_strips_echo_and_respects_min_chars() {
+        let mock = Mock::start();
+        let dir = temp_dir("chat");
+        let prompts = dir.join("prompts.jsonl");
+        let out = dir.join("teacher.jsonl");
+        fs::write(&prompts, "{\"prompt\": \"Once upon a time there was a girl named Lily.\"}\n").unwrap();
+        let cfg = GenConfig {
+            url: mock.url.clone(),
+            prompts: prompts.clone(),
+            out: out.clone(),
+            target_tokens: 10_000,
+            workers: 1,
+            chat: true,
+            model_name: "claude-sonnet-5-6".into(),
+            api_key: Some("any".into()),
+            system_prompt: Some("Write only the continuation.".into()),
+            user_template: "Continue the story that begins: {prompt}".into(),
+            min_chars: 60,
+            log_every: 0,
+            retry_delay: Duration::from_millis(10),
+            ..Default::default()
+        };
+        let rep = generate(&cfg).unwrap();
+        assert_eq!(rep.new_prompts, 1);
+        assert_eq!(rep.new_tokens, 20);
+        let text = fs::read_to_string(&out).unwrap();
+        let j = Json::parse(text.lines().next().unwrap()).unwrap();
+        assert_eq!(j.get("prompt").unwrap().as_str(), Some("Once upon a time there was a girl named Lily."));
+        let comp = j.get("completion").unwrap().as_str().unwrap();
+        assert!(comp.starts_with("She walked into the garden"), "echo not stripped: {}", comp);
+        assert_eq!(j.get("model").unwrap().as_str(), Some("claude-sonnet-5-6"));
+        assert_eq!(j.get("source").unwrap().as_str(), Some(mock.url.as_str()));
+        assert_eq!(mock.requests.lock().unwrap().len(), 1);
+        // short reply is rejected
+        let short = r#"{"choices":[{"message":{"content":"Too short."}}],"usage":{"completion_tokens":3}}"#;
+        assert!(parse_reply(short, "p", &cfg).is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -166,6 +166,8 @@ fn help() {
       --minerva-dir C:\Work\Minerva --teacher-model C:\Work\gguf\teacher.gguf \
       --llama-bin-dir C:\Work\llama.cpp\build-vulkan\bin [--ctx 2048] [--port 8091] [--threads 8] \
       [--extra-urls http://127.0.0.1:8092 --extra-workers 2]  (more teachers, e.g. a phone via Minerva)
+      (remote teacher) --url http://127.0.0.1:8787/v1 --model-name claude-sonnet-5-6 \
+      --chat --system "Continue the story..." --api-key-env MY_KEY [--min-chars 80 --retries 4]
   vulpes corpus chat --teacher teacher.jsonl --train-out models/teacher_train.txt \
       --val-out models/teacher_val.txt --val-count 40
   vulpes corpus fetch-ru --mb 2.0 --out models/corpus_ru.txt
@@ -525,6 +527,45 @@ fn corpus_gen_cmd(a: &Args) {
             cfg.extra_urls.push((u.to_string(), per));
         }
     }
+    if let Some(sys) = a.get("system") {
+        cfg.system_prompt = Some(sys.to_string());
+    }
+    if let Some(path) = a.get("system-file") {
+        match std::fs::read_to_string(path) {
+            Ok(s) => cfg.system_prompt = Some(s.trim().to_string()),
+            Err(e) => die(format!("system-file {}: {}", path, e)),
+        }
+    }
+    if let Some(t) = a.get("template") {
+        cfg.user_template = t.to_string();
+    }
+    if let Some(path) = a.get("template-file") {
+        match std::fs::read_to_string(path) {
+            Ok(s) => cfg.user_template = s.trim().to_string(),
+            Err(e) => die(format!("template-file {}: {}", path, e)),
+        }
+    }
+    cfg.chat = a.has("chat") || a.has("system") || a.has("system-file") || a.has("template") || a.has("template-file");
+    if let Some(k) = a.get("api-key") {
+        cfg.api_key = Some(k.to_string());
+    } else if let Some(name) = a.get("api-key-env") {
+        match std::env::var(name) {
+            Ok(v) if !v.is_empty() => cfg.api_key = Some(v),
+            _ => eprintln!("warning: env {} is empty or not set; sending without Authorization", name),
+        }
+    }
+    cfg.min_chars = a.u("min-chars", 80);
+    cfg.retries = a.u("retries", 4).max(1);
+    if let Some(s) = a.get("retry-delay-ms") {
+        if let Ok(ms) = s.parse::<u64>() {
+            cfg.retry_delay = Duration::from_millis(ms);
+        }
+    }
+    if let Some(s) = a.get("timeout") {
+        if let Ok(secs) = s.parse::<u64>() {
+            cfg.request_timeout = Duration::from_secs(secs.max(1));
+        }
+    }
     let mut teacher: Option<vulpes_corpus::MinervaServe> = None;
     if let Some(dir) = a.get("minerva-dir") {
         let dir = PathBuf::from(dir);
@@ -783,6 +824,22 @@ fn train_cmd(argv: &[String]) {
     model
         .save_with_meta(&c, Path::new(&out), &meta)
         .unwrap_or_else(|e| die(format!("save {}: {}", out, e)));
+    if save_best && !report.val.is_empty() {
+        let (vstep, vloss) = *report.val.last().unwrap();
+        if vloss < best_val - 1e-6 {
+            let mut bmeta = meta.clone();
+            bmeta.push(("best".into(), "true".into()));
+            if let Err(e) = model.save_with_meta(&c, Path::new(&best_out), &bmeta) {
+                eprintln!("warning: best save {}: {}", best_out, e);
+            }
+            if ckpt_opt_on {
+                if let Err(e) = std::fs::copy(Path::new(&opt_out_s), Path::new(&best_opt)) {
+                    eprintln!("warning: best opt copy {}: {}", best_opt, e);
+                }
+            }
+            eprintln!("best: final step {} val {:.4} (ppl {:.1}) saved -> {}", vstep, vloss, vloss.exp(), best_out);
+        }
+    }
     if let Some(p) = a.get("log") {
         write_train_log(p, &report);
         eprintln!("log: {}", p);
