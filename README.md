@@ -177,7 +177,13 @@ vulpes corpus chat --teacher C:\Work\Minerva\training\data\teacher_qwen3_4b.json
   --train-out models\teacher_train.txt --val-out models\teacher_val.txt --val-count 40
 # русская Википедия через HF datasets-server (HTTPS через системный curl)
 vulpes corpus fetch-ru --mb 2.0 --out models\corpus_ru.txt
+# любой датасет Hugging Face по dataset/config/split/field: база для предобучения
+vulpes corpus fetch-hf --dataset wikimedia/wikipedia --config 20231101.ru --split train `
+  --field text --mb 50 --out models\ru_base.txt --val-out models\ru_base_val.txt --val-docs 50
 ```
+
+База (эксперимент `configs/ru-base.kv`): русская Википедия 50 МБ символов (4188 статей, 88.9M символов → 16.44M
+токенов vocab 4096), модель 4.20M учится обычным LM-лоссом 8000 шагов (~24.6M токенов, ~1.5 эпохи).
 
 `corpus gen` возобновляемый (уже готовые промпты пропускаются), пишет каждую строку сразу, ждёт
 `/health` при недоступном учителе и перезапрошивает промпт после ошибки; Ctrl+C останавливает и

@@ -171,6 +171,8 @@ fn help() {
   vulpes corpus chat --teacher teacher.jsonl --train-out models/teacher_train.txt \
       --val-out models/teacher_val.txt --val-count 40
   vulpes corpus fetch-ru --mb 2.0 --out models/corpus_ru.txt
+  vulpes corpus fetch-hf --dataset wikimedia/wikipedia --config 20231101.ru --split train \
+      --field text --mb 40 --out models/corpus_ru.txt --val-out models/corpus_ru_val.txt --val-docs 50
   vulpes test-server [base_url]  (HTTP API smoke test for a running `vulpes serve`)
   vulpes dashboard [--csv models/stories_cont.csv] [--log models/stories_cont.log] \
       [--corpus teacher.jsonl --corpus-target 1000000] [--port 8088] [--open]
@@ -475,6 +477,44 @@ fn corpus_cmd(argv: &[String]) {
             }
         }
         "gen" => corpus_gen_cmd(&a),
+        "fetch-hf" => {
+            let dataset = a.req("dataset");
+            let config = a.get("config").unwrap_or("default").to_string();
+            let split = a.get("split").unwrap_or("train").to_string();
+            let field = a.get("field").unwrap_or("text").to_string();
+            let out = a.get("out").unwrap_or("models/corpus_hf.txt").to_string();
+            let val_out = a.get("val-out").map(PathBuf::from);
+            let cfg = vulpes_corpus::HfConfig {
+                dataset,
+                config,
+                split,
+                field,
+                target_mb: a.get("mb").and_then(|s| s.parse().ok()).unwrap_or(50.0),
+                out: PathBuf::from(&out),
+                val_out,
+                val_docs: a.u("val-docs", 0),
+                batch: a.u("batch", 100),
+                offset_start: a.u("offset", 0),
+                min_chars: a.u("min-chars", 200),
+            };
+            eprintln!(
+                "fetch-hf: {}/{}/{} field={} target={} MB",
+                cfg.dataset, cfg.config, cfg.split, cfg.field, cfg.target_mb
+            );
+            match vulpes_corpus::fetch_hf(&cfg) {
+                Ok(st) => eprintln!(
+                    "wrote {}: {} docs (train {}, val {}), {:.2} MB in {:.0}s ({} rows seen)",
+                    out,
+                    st.documents,
+                    st.train_docs,
+                    st.val_docs,
+                    st.chars as f64 / 1e6,
+                    st.seconds,
+                    st.rows_seen
+                ),
+                Err(e) => die(e),
+            }
+        }
         "fetch-ru" => {
             let mb: f64 = a
                 .get("mb")

@@ -1,0 +1,24 @@
+# Базовая русская модель (~4.2M): обычный LM на сыром тексте из интернета (без SFT-маски).
+# Корпус: vulpes corpus fetch-hf --dataset wikimedia/wikipedia --config 20231101.ru --split train --field text --mb 50 --out models\ru_base.txt --val-out models\ru_base_val.txt --val-docs 50
+# Затем: vulpes tokenizer train --data models\ru_base.txt --vocab 4096 --out models\ru_base.vbt
+#         vulpes tokenizer encode-file --tokenizer models\ru_base.vbt --input models\ru_base.txt --output models\ru_base.ids
+dim = 256
+layers = 4
+heads = 8
+kv-heads = 4
+ffn = 768
+ctx = 384
+rope-base = 10000
+eps = 1e-5
+tie = 1
+
+steps = 8000
+batch = 8
+lr = 3e-3
+warmup = 300
+min-lr-ratio = 0.1
+wd = 0.1
+clip = 1.0
+log-every = 200
+eval-every = 2000
+seed = 1337
