@@ -46,6 +46,14 @@ struct TeacherConfig {
     workers: usize,
     system_prompt: String,
     template: String,
+    // Training-on-teacher-corpus settings (second stage).
+    train_base: String,
+    train_tokenizer: String,
+    train_config: String,
+    train_steps: usize,
+    train_lr: f64,
+    train_out: String,
+    train_val_count: usize,
 }
 
 impl Default for TeacherConfig {
@@ -60,6 +68,13 @@ impl Default for TeacherConfig {
             workers: 8,
             system_prompt: "Ты — учитель для маленькой языковой модели. Отвечай по-русски просто, понятно и кратко (3–6 предложений), без лишних рассуждений и без вопросов к пользователю.".into(),
             template: "{prompt}".into(),
+            train_base: r"models\ru-base.best.vpm".into(),
+            train_tokenizer: r"models\ru_base.vbt".into(),
+            train_config: r"configs\ru-sft.kv".into(),
+            train_steps: 400,
+            train_lr: 1e-3,
+            train_out: r"models\ru-sft.vpm".into(),
+            train_val_count: 30,
         }
     }
 }
@@ -79,6 +94,13 @@ impl TeacherConfig {
         if let Some(v) = j.get("workers").and_then(|v| v.as_u64()) { c.workers = v as usize; }
         if let Some(v) = s("system_prompt") { c.system_prompt = v; }
         if let Some(v) = s("template") { c.template = v; }
+        if let Some(v) = s("train_base") { c.train_base = v; }
+        if let Some(v) = s("train_tokenizer") { c.train_tokenizer = v; }
+        if let Some(v) = s("train_config") { c.train_config = v; }
+        if let Some(v) = j.get("train_steps").and_then(|v| v.as_u64()) { c.train_steps = v as usize; }
+        if let Some(v) = j.get("train_lr").and_then(|v| v.as_f64()) { c.train_lr = v; }
+        if let Some(v) = s("train_out") { c.train_out = v; }
+        if let Some(v) = j.get("train_val_count").and_then(|v| v.as_u64()) { c.train_val_count = v as usize; }
         Some(c)
     }
 
@@ -89,7 +111,7 @@ impl TeacherConfig {
             }
         }
         let body = format!(
-            "{{\n  \"url\": {},\n  \"api_key\": {},\n  \"model\": {},\n  \"corpus_path\": {},\n  \"corpus_target\": {},\n  \"prompts_path\": {},\n  \"workers\": {},\n  \"system_prompt\": {},\n  \"template\": {}\n}}\n",
+            "{{\n  \"url\": {},\n  \"api_key\": {},\n  \"model\": {},\n  \"corpus_path\": {},\n  \"corpus_target\": {},\n  \"prompts_path\": {},\n  \"workers\": {},\n  \"system_prompt\": {},\n  \"template\": {},\n  \"train_base\": {},\n  \"train_tokenizer\": {},\n  \"train_config\": {},\n  \"train_steps\": {},\n  \"train_lr\": {},\n  \"train_out\": {},\n  \"train_val_count\": {}\n}}\n",
             quote(&self.url),
             quote(&self.api_key),
             quote(&self.model),
@@ -98,7 +120,14 @@ impl TeacherConfig {
             quote(&self.prompts_path),
             self.workers,
             quote(&self.system_prompt),
-            quote(&self.template)
+            quote(&self.template),
+            quote(&self.train_base),
+            quote(&self.train_tokenizer),
+            quote(&self.train_config),
+            self.train_steps,
+            self.train_lr,
+            quote(&self.train_out),
+            self.train_val_count
         );
         std::fs::write(path, body).map_err(|e| format!("write {}: {}", path.display(), e))
     }
@@ -235,10 +264,58 @@ impl TeacherRuntime {
     }
 }
 
+struct TrainRuntime {
+    child: Option<Child>,
+    exit: Option<String>,
+}
+
+impl TrainRuntime {
+    fn refresh(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(st)) => {
+                    self.exit = Some(format!("{}", st));
+                    self.child = None;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.exit = Some(format!("wait error: {}", e));
+                    self.child = None;
+                }
+            }
+        }
+    }
+
+    fn running(&mut self) -> Option<u32> {
+        self.refresh();
+        self.child.as_ref().map(|c| c.id())
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                let pid = child.id().to_string();
+                let _ = Command::new("taskkill")
+                    .args(["/PID", &pid, "/T", "/F"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(0x0800_0000)
+                    .status();
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            self.exit = Some("stopped".into());
+        }
+    }
+}
+
 struct DashState {
     cfg: DashConfig,
     corpus_cache: Mutex<Option<CorpusCache>>,
     teacher: Mutex<TeacherRuntime>,
+    train: Mutex<TrainRuntime>,
 }
 
 /// One row of the unified series: [step, loss, lr, val_loss].
@@ -568,7 +645,7 @@ fn snapshot(state: &DashState) -> String {
         };
         let target = if tc.corpus_target > 0 { tc.corpus_target } else { state.cfg.corpus_target };
         let tj = format!(
-            "\"teacher\":{{\"running\":{},\"pid\":{},\"exit\":{},\"url\":{},\"model\":{},\"corpus_path\":{},\"corpus_target\":{},\"prompts_path\":{},\"workers\":{},\"system_prompt\":{},\"template\":{},\"has_key\":{},\"log_tail\":[{}]}}",
+            "\"teacher\":{{\"running\":{},\"pid\":{},\"exit\":{},\"url\":{},\"model\":{},\"corpus_path\":{},\"corpus_target\":{},\"prompts_path\":{},\"workers\":{},\"system_prompt\":{},\"template\":{},\"has_key\":{},\"train_base\":{},\"train_tokenizer\":{},\"train_config\":{},\"train_steps\":{},\"train_lr\":{},\"train_out\":{},\"train_val_count\":{},\"log_tail\":[{}]}}",
             running_pid.is_some(),
             running_pid.map(|p| p.to_string()).unwrap_or_else(|| "null".into()),
             exit.as_ref().map(|e| quote(e)).unwrap_or_else(|| "null".into()),
@@ -581,6 +658,13 @@ fn snapshot(state: &DashState) -> String {
             quote(&tc.system_prompt),
             quote(&tc.template),
             !tc.api_key.trim().is_empty(),
+            quote(&tc.train_base),
+            quote(&tc.train_tokenizer),
+            quote(&tc.train_config),
+            tc.train_steps,
+            tc.train_lr,
+            quote(&tc.train_out),
+            tc.train_val_count,
             log_tail.iter().map(|l| quote(l)).collect::<Vec<_>>().join(",")
         );
         (path, target, tj)
@@ -601,6 +685,17 @@ fn snapshot(state: &DashState) -> String {
         s.push_str("\"corpus\":null,");
     }
     s.push_str(&teacher_json);
+    let train_json = {
+        let mut tr = state.train.lock().unwrap();
+        let pid = tr.running();
+        format!(
+            ",\"train\":{{\"running\":{},\"pid\":{},\"exit\":{}}}",
+            pid.is_some(),
+            pid.map(|p| p.to_string()).unwrap_or_else(|| "null".into()),
+            tr.exit.as_ref().map(|e| quote(e)).unwrap_or_else(|| "null".into())
+        )
+    };
+    s.push_str(&train_json);
     s.push('}');
     s
 }
@@ -676,7 +771,155 @@ fn handle(mut stream: TcpStream, state: Arc<DashState>) {
         let _ = write_response(&mut stream, 200, "application/json; charset=utf-8", br#"{"ok":true}"#);
         return;
     }
+    if method == "POST" && path == "/api/train/start" {
+        let (status, resp) = train_start(&state, &body);
+        let _ = write_response(&mut stream, status, "application/json; charset=utf-8", resp.as_bytes());
+        return;
+    }
+    if method == "POST" && path == "/api/train/stop" {
+        let mut tr = state.train.lock().unwrap();
+        tr.stop();
+        let _ = write_response(&mut stream, 200, "application/json; charset=utf-8", br#"{"ok":true}"#);
+        return;
+    }
     let _ = write_response(&mut stream, 405, "text/plain; charset=utf-8", b"method not allowed");
+}
+
+fn train_start(state: &DashState, body: &[u8]) -> (u16, String) {
+    let text = String::from_utf8_lossy(body);
+    let Ok(j) = Json::parse(&text) else {
+        return (400, r#"{"ok":false,"error":"некорректный JSON"}"#.into());
+    };
+    let mut tr = state.train.lock().unwrap();
+    if let Some(pid) = tr.running() {
+        return (400, format!("{{\"ok\":false,\"error\":{}}}", quote(&format!("обучение уже идёт (PID {})", pid))));
+    }
+    let mut cfg = state.teacher.lock().unwrap().cfg.clone();
+    let s = |k: &str| j.get(k).and_then(|v| v.as_str()).map(|x| x.trim().to_string());
+    if let Some(v) = s("train_base") { cfg.train_base = v; }
+    if let Some(v) = s("train_tokenizer") { cfg.train_tokenizer = v; }
+    if let Some(v) = s("train_config") { cfg.train_config = v; }
+    if let Some(v) = j.get("train_steps").and_then(|v| v.as_u64()) { cfg.train_steps = v as usize; }
+    if let Some(v) = j.get("train_lr").and_then(|v| v.as_f64()) { cfg.train_lr = v; }
+    if let Some(v) = s("train_out") { cfg.train_out = v; }
+    if let Some(v) = j.get("train_val_count").and_then(|v| v.as_u64()) { cfg.train_val_count = v as usize; }
+    if cfg.train_steps == 0 {
+        return (400, r#"{"ok":false,"error":"число шагов должно быть больше 0"}"#.into());
+    }
+    if !Path::new(&cfg.train_base).is_file() {
+        return (400, format!("{{\"ok\":false,\"error\":{}}}", quote(&format!("базовая модель не найдена: {}", cfg.train_base))));
+    }
+    if !Path::new(&cfg.train_tokenizer).is_file() {
+        return (400, format!("{{\"ok\":false,\"error\":{}}}", quote(&format!("токенизатор не найден: {}", cfg.train_tokenizer))));
+    }
+    if !Path::new(&cfg.train_config).is_file() {
+        return (400, format!("{{\"ok\":false,\"error\":{}}}", quote(&format!("конфиг не найден: {}", cfg.train_config))));
+    }
+    if !Path::new(&cfg.corpus_path).is_file() {
+        return (400, format!("{{\"ok\":false,\"error\":{}}}", quote(&format!("корпус учителя не найден: {}", cfg.corpus_path))));
+    }
+    {
+        let mut teacher = state.teacher.lock().unwrap();
+        teacher.cfg = cfg.clone();
+        if let Err(e) = teacher.cfg.save(Path::new(TEACHER_CONFIG_PATH)) {
+            eprintln!("dashboard: save config: {}", e);
+        }
+    }
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => return (400, format!("{{\"ok\":false,\"error\":{}}}", quote(&format!("current_exe: {}", e)))),
+    };
+    // 1. Convert the teacher jsonl into U:/A: chat files.
+    let chat = Command::new(&exe)
+        .args([
+            "corpus",
+            "chat",
+            "--teacher",
+            &cfg.corpus_path,
+            "--train-out",
+            r"models\ru_sft_train.txt",
+            "--val-out",
+            r"models\ru_sft_val.txt",
+            "--val-count",
+            &cfg.train_val_count.to_string(),
+        ])
+        .output();
+    match chat {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            return (400, format!("{{\"ok\":false,\"error\":{}}}", quote(&format!("corpus chat: {}", err))));
+        }
+        Err(e) => return (400, format!("{{\"ok\":false,\"error\":{}}}", quote(&format!("corpus chat: {}", e)))),
+    }
+    // 2. Fresh optimizer on top of the base weights (copy without .opt).
+    let init = r"models\_sft_init.vpm";
+    if let Err(e) = std::fs::copy(&cfg.train_base, init) {
+        return (400, format!("{{\"ok\":false,\"error\":{}}}", quote(&format!("copy base: {}", e))));
+    }
+    let _ = std::fs::remove_file(format!("{}.opt", init));
+    // 3. Spawn training; its stderr/CSV are the dashboard's live log/CSV.
+    if let Some(dir) = state.cfg.log.parent() {
+        if !dir.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+    }
+    let log = match OpenOptions::new().create(true).write(true).truncate(true).open(&state.cfg.log) {
+        Ok(f) => f,
+        Err(e) => return (400, format!("{{\"ok\":false,\"error\":{}}}", quote(&format!("open log: {}", e)))),
+    };
+    let log2 = match log.try_clone() {
+        Ok(f) => f,
+        Err(e) => return (400, format!("{{\"ok\":false,\"error\":{}}}", quote(&format!("clone log: {}", e)))),
+    };
+    let mut cmd = Command::new(&exe);
+    cmd.args([
+        "train",
+        "--config",
+        &cfg.train_config,
+        "--resume",
+        init,
+        "--data",
+        r"models\ru_sft_train.txt",
+        "--tokenizer",
+        &cfg.train_tokenizer,
+        "--val-data",
+        r"models\ru_sft_val.txt",
+        "--steps",
+        &cfg.train_steps.to_string(),
+        "--lr",
+        &format!("{}", cfg.train_lr),
+        "--warmup",
+        "30",
+        "--save-every",
+        "50",
+        "--eval-every",
+        "50",
+        "--log-every",
+        "20",
+        "--save-best",
+        "--patience",
+        "8",
+        "--log",
+        &state.cfg.csv.display().to_string(),
+        "--out",
+        &cfg.train_out,
+    ]);
+    cmd.stdin(Stdio::null()).stdout(Stdio::from(log)).stderr(Stdio::from(log2));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    match cmd.spawn() {
+        Ok(child) => {
+            let pid = child.id();
+            tr.child = Some(child);
+            tr.exit = None;
+            (200, format!("{{\"ok\":true,\"pid\":{}}}", pid))
+        }
+        Err(e) => (400, format!("{{\"ok\":false,\"error\":{}}}", quote(&format!("запуск обучения: {}", e)))),
+    }
 }
 
 fn teacher_start(state: &DashState, body: &[u8]) -> (u16, String) {
@@ -762,6 +1005,7 @@ pub fn serve(cfg: DashConfig) -> Result<(), String> {
             exit: None,
             log_path: PathBuf::from(TEACHER_LOG_PATH),
         }),
+        train: Mutex::new(TrainRuntime { child: None, exit: None }),
     });
     for conn in listener.incoming() {
         match conn {
@@ -844,6 +1088,7 @@ done: final loss 1.8729, steps 650..2000 in 930.6s, saved models/s.vpm
                 exit: None,
                 log_path: dir.join("teacher.log"),
             }),
+            train: Mutex::new(TrainRuntime { child: None, exit: None }),
         };
         let snap = snapshot(&st);
         let j = Json::parse(&snap).expect("snapshot JSON");

@@ -222,6 +222,27 @@
     <pre class="log teacher-log" id="teacherLog"></pre>
   </div>
 
+  <div class="panel" id="trainPanel">
+    <div class="panel-head">
+      <h2>Обучение на корпусе учителя</h2>
+      <div class="legend"><span id="trainStatus">—</span></div>
+    </div>
+    <div class="form-grid">
+      <label>Базовая модель (веса)<input id="trBase" type="text"></label>
+      <label>Токенизатор<input id="trTok" type="text"></label>
+      <label>Конфиг<input id="trConfig" type="text"></label>
+      <label>Шагов<input id="trSteps" type="number" min="1" step="50"></label>
+      <label>Learning rate<input id="trLr" type="number" step="0.0001"></label>
+      <label>Выходная модель<input id="trOut" type="text"></label>
+      <label>Val-примеров<input id="trVal" type="number" min="1"></label>
+    </div>
+    <div class="form-actions">
+      <button id="btnTrainStart" class="btn primary">▶ Обучить на корпусе учителя</button>
+      <button id="btnTrainStop" class="btn danger">■ Остановить обучение</button>
+      <span id="trainMsg" class="msg"></span>
+    </div>
+  </div>
+
   <div class="panel">
     <div class="panel-head">
       <h2>Кривые обучения</h2>
@@ -534,10 +555,10 @@ function render(s) {
   drawLossChart(rows, target);
   drawLrChart(rows);
   renderLog(log.tail || []);
-  renderTeacher(s.teacher);
+  renderTeacher(s.teacher, s.train);
 }
 
-function renderTeacher(t) {
+function renderTeacher(t, tr) {
   if (!t) return;
   const running = !!t.running;
   $('teacherStatus').textContent = running
@@ -545,6 +566,14 @@ function renderTeacher(t) {
     : (t.exit ? `остановлен (${t.exit})` : 'остановлен');
   $('btnStart').disabled = running;
   $('btnStop').disabled = !running;
+  if (tr) {
+    const trRunning = !!tr.running;
+    $('trainStatus').textContent = trRunning
+      ? `обучается · PID ${tr.pid}`
+      : (tr.exit ? `остановлено (${tr.exit})` : 'не запущено');
+    $('btnTrainStart').disabled = trRunning;
+    $('btnTrainStop').disabled = !trRunning;
+  }
   if (!teacherFilled) {
     $('tUrl').value = t.url || '';
     $('tModel').value = t.model || '';
@@ -555,6 +584,13 @@ function renderTeacher(t) {
     $('tTemplate').value = t.template || '{prompt}';
     $('tSystem').value = t.system_prompt || '';
     $('tKey').placeholder = t.has_key ? 'ключ сохранён — оставьте пустым, чтобы не менять' : 'ключ не задан';
+    $('trBase').value = t.train_base || '';
+    $('trTok').value = t.train_tokenizer || '';
+    $('trConfig').value = t.train_config || '';
+    $('trSteps').value = t.train_steps || 400;
+    $('trLr').value = t.train_lr || 0.001;
+    $('trOut').value = t.train_out || '';
+    $('trVal').value = t.train_val_count || 30;
     teacherFilled = true;
   }
   const el = $('teacherLog');
@@ -611,6 +647,49 @@ async function stopTeacher() {
   poll();
 }
 
+async function startTrain() {
+  const msg = $('trainMsg');
+  msg.className = 'msg';
+  msg.textContent = 'готовлю данные и запускаю обучение…';
+  const payload = {
+    train_base: $('trBase').value.trim(),
+    train_tokenizer: $('trTok').value.trim(),
+    train_config: $('trConfig').value.trim(),
+    train_steps: parseInt($('trSteps').value, 10) || 0,
+    train_lr: parseFloat($('trLr').value) || 0.001,
+    train_out: $('trOut').value.trim(),
+    train_val_count: parseInt($('trVal').value, 10) || 30,
+  };
+  try {
+    const r = await fetch('/api/train/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    const j = await r.json();
+    if (j.ok) {
+      msg.className = 'msg ok';
+      msg.textContent = `обучение запущено (PID ${j.pid})`;
+    } else {
+      msg.className = 'msg err';
+      msg.textContent = j.error || 'ошибка запуска обучения';
+    }
+  } catch (e) {
+    msg.className = 'msg err';
+    msg.textContent = 'нет связи с сервером мониторинга';
+  }
+  poll();
+}
+
+async function stopTrain() {
+  const msg = $('trainMsg');
+  try {
+    await fetch('/api/train/stop', { method: 'POST' });
+    msg.className = 'msg';
+    msg.textContent = 'обучение остановлено';
+  } catch (e) {
+    msg.className = 'msg err';
+    msg.textContent = 'нет связи с сервером мониторинга';
+  }
+  poll();
+}
+
 async function poll() {
   try {
     const r = await fetch('/api/state', { cache: 'no-store' });
@@ -630,6 +709,8 @@ $('lossChart').addEventListener('mousemove', onHover);
 $('lossChart').addEventListener('mouseleave', () => { $('tooltip').style.display = 'none'; });
 $('btnStart').addEventListener('click', startTeacher);
 $('btnStop').addEventListener('click', stopTeacher);
+$('btnTrainStart').addEventListener('click', startTrain);
+$('btnTrainStop').addEventListener('click', stopTrain);
 window.addEventListener('resize', () => { if (state) { drawLossChart(state.rows || [], state.log.target); drawLrChart(state.rows || []); } });
 poll();
 </script>
