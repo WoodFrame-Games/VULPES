@@ -71,25 +71,43 @@ fn fetch_rows(cfg: &HfConfig, offset: usize, length: usize) -> Result<Vec<String
         .replace("{split}", &pct(&cfg.split))
         .replace("{offset}", &offset.to_string())
         .replace("{length}", &length.to_string());
-    let body = curl_get(&url)?;
-    let j = Json::parse(&body).map_err(|e| {
-        let head: String = body.chars().take(200).collect();
-        format!("API response at offset {}: {} ({})", offset, e, head)
-    })?;
-    if let Some(err) = j.get("error") {
-        return Err(format!("datasets-server error at offset {}: {:?}", offset, err));
-    }
-    let rows = j.get("rows").and_then(|v| v.as_arr()).unwrap_or(&[]);
-    let mut out = Vec::new();
-    for row in rows {
-        if let Some(t) = row.get("row").and_then(|r| r.get(&cfg.field)).and_then(|t| t.as_str()) {
-            out.push(t.to_string());
-        } else {
-            // keep offsets aligned even if a row lacks the field
-            out.push(String::new());
+    let mut last_err = String::new();
+    for attempt in 0..6 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_secs(2 * attempt as u64));
         }
+        let body = match curl_get(&url) {
+            Ok(b) => b,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
+        let j = match Json::parse(&body) {
+            Ok(j) => j,
+            Err(e) => {
+                let head: String = body.chars().take(120).collect();
+                last_err = format!("API response at offset {}: {} ({})", offset, e, head);
+                continue;
+            }
+        };
+        if let Some(err) = j.get("error") {
+            last_err = format!("datasets-server error at offset {}: {:?}", offset, err);
+            continue;
+        }
+        let rows = j.get("rows").and_then(|v| v.as_arr()).unwrap_or(&[]);
+        let mut out = Vec::new();
+        for row in rows {
+            if let Some(t) = row.get("row").and_then(|r| r.get(&cfg.field)).and_then(|t| t.as_str()) {
+                out.push(t.to_string());
+            } else {
+                // keep offsets aligned even if a row lacks the field
+                out.push(String::new());
+            }
+        }
+        return Ok(out);
     }
-    Ok(out)
+    Err(last_err)
 }
 
 fn write_docs(path: &Path, docs: &[String]) -> Result<usize, String> {
@@ -114,6 +132,10 @@ pub fn fetch_hf(cfg: &HfConfig) -> Result<HfStats, String> {
     let mut offset = cfg.offset_start;
     let mut req = 0usize;
     while size < target {
+        // Pace requests: datasets-server rate-limits bursts with HTML error pages.
+        if req > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
         let texts = fetch_rows(cfg, offset, batch)?;
         req += 1;
         if texts.is_empty() {
