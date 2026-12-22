@@ -16,3 +16,7 @@
 /TGDATA/
 
 /models/*.out
+
+/models/*.jsonl
+
+/models/_*

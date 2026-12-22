@@ -1,0 +1,26 @@
+# SFT-этап поверх базовой модели ru-base (4.2M): учитель deepseek-v4.1-flash-1214 по API.
+# Промпты: vulpes corpus prompts-ru --out models\ru_sft_prompts.jsonl --count 600
+# Корпус:  vulpes corpus gen --prompts models\ru_sft_prompts.jsonl --out ... --url https://api.samp.team/v1 \
+#            --model-name deepseek-v4.1-flash-1214 --chat --api-key-env SAMP_KEY --system-file ... --template-file ...
+# Данные:  vulpes corpus chat --teacher ... --train-out models\ru_sft_train.txt --val-out models\ru_sft_val.txt --val-count 30
+dim = 256
+layers = 4
+heads = 8
+kv-heads = 4
+ffn = 768
+ctx = 384
+rope-base = 10000
+eps = 1e-5
+tie = 1
+
+steps = 400
+batch = 8
+lr = 1e-3
+warmup = 30
+min-lr-ratio = 0.1
+wd = 0.1
+clip = 1.0
+log-every = 20
+eval-every = 50
+seed = 1337
+mask-prompt = 1

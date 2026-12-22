@@ -283,7 +283,9 @@ fn wait_healthy(base_url: &str, shared: &Shared) -> bool {
             return false;
         }
         if let Ok(r) = http::get(&url, Duration::from_secs(2)) {
-            if r.status == 200 {
+            // Minerva answers 200 on /health; remote OpenAI-compatible APIs may
+            // not have /health at all (404/401/400 still means the server is up).
+            if r.status == 200 || (300..500).contains(&r.status) {
                 return true;
             }
         }
@@ -588,6 +590,10 @@ mod tests {
         }
     }
 
+    /// Tests share the process-wide stop flag (`vulpes_core::stop`), so run them
+    /// one at a time to keep the interrupt test from stopping the others.
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     fn temp_dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("vulpes_gen_test_{}_{}", name, std::process::id()));
         let _ = fs::remove_dir_all(&d);
@@ -597,6 +603,7 @@ mod tests {
 
     #[test]
     fn resume_skips_done_and_stops_at_target() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mock = Mock::start();
         let dir = temp_dir("resume");
         let prompts = dir.join("prompts.jsonl");
@@ -644,6 +651,7 @@ mod tests {
 
     #[test]
     fn parallel_workers_write_all_prompts_once() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mock = Mock::start();
         let dir = temp_dir("parallel");
         let prompts = dir.join("prompts.jsonl");
@@ -677,6 +685,7 @@ mod tests {
 
     #[test]
     fn extra_endpoint_shares_queue_and_tags_source() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // PC teacher is slower; the "phone" endpoint is fast. Both must get work,
         // all prompts must be produced exactly once, and lines carry `source`.
         let pc = Mock::start_delayed(8);
@@ -728,6 +737,7 @@ mod tests {
 
     #[test]
     fn retries_until_server_healthy() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Start from a bogus port, then verify a failed ask returns None fast.
         let dir = temp_dir("retry");
         let prompts = dir.join("prompts.jsonl");
@@ -755,6 +765,7 @@ mod tests {
 
     #[test]
     fn http_chunked_completion_parses() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mock = Mock::start();
         let body = "{\"model\":\"qwen3\",\"prompt\":\"x\",\"max_tokens\":8}";
         let r = httpc::post_json(&format!("{}/v1/completions", mock.url), body, Duration::from_secs(5)).unwrap();
@@ -767,6 +778,7 @@ mod tests {
 
     #[test]
     fn chat_mode_strips_echo_and_respects_min_chars() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mock = Mock::start();
         let dir = temp_dir("chat");
         let prompts = dir.join("prompts.jsonl");

@@ -476,6 +476,14 @@ fn corpus_cmd(argv: &[String]) {
                 Err(e) => die(e),
             }
         }
+        "prompts-ru" => {
+            let out = a.get("out").unwrap_or("models/ru_sft_prompts.jsonl").to_string();
+            let count = a.u("count", 600);
+            match vulpes_corpus::write_ru_sft_prompts(Path::new(&out), count) {
+                Ok(n) => eprintln!("ru SFT prompts written: {} -> {}", n, out),
+                Err(e) => die(e),
+            }
+        }
         "gen" => corpus_gen_cmd(&a),
         "fetch-hf" => {
             let dataset = a.req("dataset");

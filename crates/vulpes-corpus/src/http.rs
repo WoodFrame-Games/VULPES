@@ -99,7 +99,60 @@ fn dechunk(raw: &[u8]) -> Result<(Vec<u8>, usize, bool), String> {
     }
 }
 
+/// HTTPS requests are delegated to the system `curl` (Windows 10+ ships curl.exe);
+/// the key and body go through a temporary curl config file, not the command line.
+fn curl_request(method: &str, url: &str, body: Option<&str>, bearer: Option<&str>, timeout: Duration) -> Result<Response, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let id = format!("{}_{}", std::process::id(), SEQ.fetch_add(1, Ordering::SeqCst));
+    let dir = std::env::temp_dir();
+    let cfg_path = dir.join(format!("vulpes_curl_{}.cfg", id));
+    let body_path = dir.join(format!("vulpes_curl_{}.body", id));
+    let out_path = dir.join(format!("vulpes_curl_{}.out", id));
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let fwd = |p: &std::path::Path| p.display().to_string().replace('\\', "/");
+    let mut cfg = String::new();
+    cfg.push_str(&format!("url = \"{}\"\n", esc(url)));
+    cfg.push_str("silent\nshow-error\n");
+    cfg.push_str(&format!("max-time = {}\n", timeout.as_secs().max(1)));
+    cfg.push_str(&format!("request = \"{}\"\n", method));
+    if let Some(k) = bearer {
+        cfg.push_str(&format!("header = \"Authorization: Bearer {}\"\n", esc(k)));
+    }
+    if let Some(b) = body {
+        std::fs::write(&body_path, b).map_err(|e| format!("write curl body: {}", e))?;
+        cfg.push_str("header = \"Content-Type: application/json\"\n");
+        cfg.push_str(&format!("data-binary = \"@{}\"\n", fwd(&body_path)));
+    }
+    cfg.push_str(&format!("output = \"{}\"\n", fwd(&out_path)));
+    cfg.push_str("write-out = \"%{http_code}\"\n");
+    std::fs::write(&cfg_path, cfg).map_err(|e| format!("write curl config: {}", e))?;
+    let curl = std::env::var("CURL").unwrap_or_else(|_| "curl".to_string());
+    let out = std::process::Command::new(&curl)
+        .arg("-K")
+        .arg(&cfg_path)
+        .output()
+        .map_err(|e| format!("run {} (needed for HTTPS): {}", curl, e))?;
+    let status_text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let body_bytes = std::fs::read(&out_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&cfg_path);
+    let _ = std::fs::remove_file(&body_path);
+    let _ = std::fs::remove_file(&out_path);
+    let status: u16 = status_text.parse().unwrap_or(0);
+    if status == 0 {
+        return Err(format!(
+            "curl {}: {}",
+            url,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(Response { status, headers: Vec::new(), body: body_bytes })
+}
+
 fn request(method: &str, url: &str, body: Option<&str>, bearer: Option<&str>, timeout: Duration) -> Result<Response, String> {
+    if url.starts_with("https://") {
+        return curl_request(method, url, body, bearer, timeout);
+    }
     let u = parse_url(url)?;
     let addr = (u.host.as_str(), u.port);
     let mut stream = TcpStream::connect(addr).map_err(|e| format!("connect {}:{}: {}", u.host, u.port, e))?;
