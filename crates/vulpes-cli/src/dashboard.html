@@ -144,6 +144,8 @@
   .btn.primary { background: linear-gradient(90deg, #0ea5e9, #6366f1); border-color: transparent; color: #fff; }
   .btn.danger { background: #3b1220; border-color: #7f1d1d; color: #fecaca; }
   .btn:disabled { opacity: .45; cursor: default; }
+  .btn.small { padding: 5px 10px; font-size: 12px; border-radius: 8px; }
+  .btn.active { border-color: #38bdf8; color: #e0f2fe; background: #0c2a44; }
   .msg { font-size: 12.5px; color: var(--muted); }
   .msg.err { color: var(--rose); }
   .msg.ok { color: var(--lime); }
@@ -158,6 +160,10 @@
       <div class="sub">мониторинг обучения в реальном времени</div>
     </div>
     <div class="status-box">
+      <span class="view-switch">
+        <button id="hdrViewBase" class="btn small">База 8M</button>
+        <button id="hdrViewSft" class="btn small">SFT</button>
+      </span>
       <span id="statusPill" class="pill"><span class="dot"></span><span id="statusText">загрузка…</span></span>
       <span id="conn" class="conn">подключение…</span>
     </div>
@@ -487,6 +493,8 @@ function renderLog(tail) {
 function render(s) {
   state = s;
   const log = s.log, rows = s.rows || [], corpus = s.corpus;
+  $('hdrViewBase').className = 'btn small' + (s.view === 'base' ? ' active' : '');
+  $('hdrViewSft').className = 'btn small' + (s.view === 'sft' ? ' active' : '');
   $('paths').textContent = `CSV: ${s.csv.path}   ·   журнал: ${s.log.path}` + (corpus ? `   ·   корпус: ${corpus.path}` : '');
 
   // status
@@ -725,6 +733,8 @@ $('btnTrainStart').addEventListener('click', startTrain);
 $('btnTrainStop').addEventListener('click', stopTrain);
 $('btnViewBase').addEventListener('click', () => setView('base'));
 $('btnViewSft').addEventListener('click', () => setView('sft'));
+$('hdrViewBase').addEventListener('click', () => setView('base'));
+$('hdrViewSft').addEventListener('click', () => setView('sft'));
 window.addEventListener('resize', () => { if (state) { drawLossChart(state.rows || [], state.log.target); drawLrChart(state.rows || []); } });
 poll();
 </script>

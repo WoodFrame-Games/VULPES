@@ -409,6 +409,7 @@ fn parse_log(path: &Path) -> LogInfo {
     let text = String::from_utf8_lossy(&bytes);
     let mut series: BTreeMap<u64, Row> = BTreeMap::new();
     let mut done = false;
+    let mut cur_target: Option<u64> = None;
     for raw in text.lines() {
         let line = raw.trim_end_matches(['\r', '\n']);
         let t = line.trim();
@@ -425,6 +426,7 @@ fn parse_log(path: &Path) -> LogInfo {
                 info.val_ppl = None;
                 info.last_checkpoint = None;
                 done = false;
+                cur_target = None;
             }
         }
         let toks: Vec<&str> = t.split_whitespace().collect();
@@ -432,6 +434,18 @@ fn parse_log(path: &Path) -> LogInfo {
             if first == "step" && toks.len() >= 10 {
                 if let Some((a, b)) = toks[1].split_once('/') {
                     if let (Ok(step), Ok(target)) = (a.parse::<u64>(), b.parse::<u64>()) {
+                        // A different target means another run got mixed into this log
+                        // (e.g. an SFT run appended to a base-training log): start fresh.
+                        if cur_target.is_some() && cur_target != Some(target) {
+                            series.clear();
+                            info.steps.clear();
+                            info.val_step = None;
+                            info.val_loss = None;
+                            info.val_ppl = None;
+                            info.last_checkpoint = None;
+                            done = false;
+                        }
+                        cur_target = Some(target);
                         let loss = token_after(&toks, "loss").and_then(|s| s.parse::<f64>().ok());
                         let ppl = token_after(&toks, "ppl").and_then(|s| s.parse::<f64>().ok());
                         let lr = token_after(&toks, "lr").and_then(|s| s.parse::<f64>().ok());
