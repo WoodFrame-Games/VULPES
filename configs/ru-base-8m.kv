@@ -1,0 +1,22 @@
+# Базовая русская модель (~8.06M): обычный LM на сыром тексте (русская Википедия, 16.44M токенов).
+# Корпус: models\ru_base.ids (vulpes corpus fetch-hf ... --mb 50), токенизатор models\ru_base.vbt (vocab 4096).
+dim = 384
+layers = 4
+heads = 8
+kv-heads = 4
+ffn = 1024
+ctx = 384
+rope-base = 10000
+eps = 1e-5
+tie = 1
+
+steps = 7000
+batch = 8
+lr = 2.5e-3
+warmup = 300
+min-lr-ratio = 0.1
+wd = 0.1
+clip = 1.0
+log-every = 200
+eval-every = 2000
+seed = 1337
