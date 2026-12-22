@@ -43,6 +43,7 @@ struct TeacherConfig {
     corpus_path: String,
     corpus_target: u64,
     prompts_path: String,
+    prompts_count: usize,
     workers: usize,
     system_prompt: String,
     template: String,
@@ -65,6 +66,7 @@ impl Default for TeacherConfig {
             corpus_path: r"C:\Work\Minerva\training\data\teacher_deepseek_ru.jsonl".into(),
             corpus_target: 100_000,
             prompts_path: r"models\ru_sft_prompts.jsonl".into(),
+            prompts_count: 1000,
             workers: 8,
             system_prompt: "Ты — учитель для маленькой языковой модели. Отвечай по-русски просто, понятно и кратко (3–6 предложений), без лишних рассуждений и без вопросов к пользователю.".into(),
             template: "{prompt}".into(),
@@ -91,6 +93,7 @@ impl TeacherConfig {
         if let Some(v) = s("corpus_path") { c.corpus_path = v; }
         if let Some(v) = j.get("corpus_target").and_then(|v| v.as_u64()) { c.corpus_target = v; }
         if let Some(v) = s("prompts_path") { c.prompts_path = v; }
+        if let Some(v) = j.get("prompts_count").and_then(|v| v.as_u64()) { c.prompts_count = v as usize; }
         if let Some(v) = j.get("workers").and_then(|v| v.as_u64()) { c.workers = v as usize; }
         if let Some(v) = s("system_prompt") { c.system_prompt = v; }
         if let Some(v) = s("template") { c.template = v; }
@@ -111,13 +114,14 @@ impl TeacherConfig {
             }
         }
         let body = format!(
-            "{{\n  \"url\": {},\n  \"api_key\": {},\n  \"model\": {},\n  \"corpus_path\": {},\n  \"corpus_target\": {},\n  \"prompts_path\": {},\n  \"workers\": {},\n  \"system_prompt\": {},\n  \"template\": {},\n  \"train_base\": {},\n  \"train_tokenizer\": {},\n  \"train_config\": {},\n  \"train_steps\": {},\n  \"train_lr\": {},\n  \"train_out\": {},\n  \"train_val_count\": {}\n}}\n",
+            "{{\n  \"url\": {},\n  \"api_key\": {},\n  \"model\": {},\n  \"corpus_path\": {},\n  \"corpus_target\": {},\n  \"prompts_path\": {},\n  \"prompts_count\": {},\n  \"workers\": {},\n  \"system_prompt\": {},\n  \"template\": {},\n  \"train_base\": {},\n  \"train_tokenizer\": {},\n  \"train_config\": {},\n  \"train_steps\": {},\n  \"train_lr\": {},\n  \"train_out\": {},\n  \"train_val_count\": {}\n}}\n",
             quote(&self.url),
             quote(&self.api_key),
             quote(&self.model),
             quote(&self.corpus_path),
             self.corpus_target,
             quote(&self.prompts_path),
+            self.prompts_count,
             self.workers,
             quote(&self.system_prompt),
             quote(&self.template),
@@ -645,7 +649,7 @@ fn snapshot(state: &DashState) -> String {
         };
         let target = if tc.corpus_target > 0 { tc.corpus_target } else { state.cfg.corpus_target };
         let tj = format!(
-            "\"teacher\":{{\"running\":{},\"pid\":{},\"exit\":{},\"url\":{},\"model\":{},\"corpus_path\":{},\"corpus_target\":{},\"prompts_path\":{},\"workers\":{},\"system_prompt\":{},\"template\":{},\"has_key\":{},\"train_base\":{},\"train_tokenizer\":{},\"train_config\":{},\"train_steps\":{},\"train_lr\":{},\"train_out\":{},\"train_val_count\":{},\"log_tail\":[{}]}}",
+            "\"teacher\":{{\"running\":{},\"pid\":{},\"exit\":{},\"url\":{},\"model\":{},\"corpus_path\":{},\"corpus_target\":{},\"prompts_path\":{},\"prompts_count\":{},\"workers\":{},\"system_prompt\":{},\"template\":{},\"has_key\":{},\"train_base\":{},\"train_tokenizer\":{},\"train_config\":{},\"train_steps\":{},\"train_lr\":{},\"train_out\":{},\"train_val_count\":{},\"log_tail\":[{}]}}",
             running_pid.is_some(),
             running_pid.map(|p| p.to_string()).unwrap_or_else(|| "null".into()),
             exit.as_ref().map(|e| quote(e)).unwrap_or_else(|| "null".into()),
@@ -654,6 +658,7 @@ fn snapshot(state: &DashState) -> String {
             quote(&tc.corpus_path),
             tc.corpus_target,
             quote(&tc.prompts_path),
+            tc.prompts_count,
             tc.workers,
             quote(&tc.system_prompt),
             quote(&tc.template),
@@ -940,9 +945,35 @@ fn teacher_start(state: &DashState, body: &[u8]) -> (u16, String) {
     if let Some(v) = s("corpus_path") { cfg.corpus_path = v; }
     if let Some(v) = j.get("corpus_target").and_then(|v| v.as_u64()) { cfg.corpus_target = v; }
     if let Some(v) = s("prompts_path") { cfg.prompts_path = v; }
+    if let Some(v) = j.get("prompts_count").and_then(|v| v.as_u64()) { cfg.prompts_count = v as usize; }
     if let Some(v) = j.get("workers").and_then(|v| v.as_u64()) { cfg.workers = v as usize; }
     if let Some(v) = j.get("system_prompt").and_then(|v| v.as_str()) { cfg.system_prompt = v.to_string(); }
     if let Some(v) = j.get("template").and_then(|v| v.as_str()) { cfg.template = v.to_string(); }
+    // Regenerate the prompt list when a story count is given (0 = keep the file as is).
+    if cfg.prompts_count > 0 {
+        let exe = match std::env::current_exe() {
+            Ok(e) => e,
+            Err(e) => return (400, format!("{{\"ok\":false,\"error\":{}}}", quote(&format!("current_exe: {}", e)))),
+        };
+        let out = Command::new(&exe)
+            .args([
+                "corpus",
+                "prompts-ru",
+                "--out",
+                &cfg.prompts_path,
+                "--count",
+                &cfg.prompts_count.to_string(),
+            ])
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                return (400, format!("{{\"ok\":false,\"error\":{}}}", quote(&format!("prompts-ru: {}", err))));
+            }
+            Err(e) => return (400, format!("{{\"ok\":false,\"error\":{}}}", quote(&format!("prompts-ru: {}", e)))),
+        }
+    }
     tr.cfg = cfg;
     if let Err(e) = tr.cfg.save(Path::new(TEACHER_CONFIG_PATH)) {
         eprintln!("dashboard: save teacher config: {}", e);

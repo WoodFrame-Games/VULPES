@@ -210,6 +210,7 @@
       <label>Корпус учителя (jsonl)<input id="tCorpus" type="text"></label>
       <label>Цель корпуса, токенов<input id="tTarget" type="number" min="1" step="1000"></label>
       <label>Промпты (jsonl)<input id="tPrompts" type="text"></label>
+      <label>Кол-во историй (промптов; 0 = не менять файл)<input id="tCount" type="number" min="0" step="100"></label>
       <label>Воркеров<input id="tWorkers" type="number" min="1" max="32"></label>
       <label>Шаблон запроса<input id="tTemplate" type="text" placeholder="{prompt}"></label>
       <label class="wide">Системный промпт<textarea id="tSystem" rows="2"></textarea></label>
@@ -580,6 +581,7 @@ function renderTeacher(t, tr) {
     $('tCorpus').value = t.corpus_path || '';
     $('tTarget').value = t.corpus_target || '';
     $('tPrompts').value = t.prompts_path || '';
+    $('tCount').value = t.prompts_count ?? 1000;
     $('tWorkers').value = t.workers || 8;
     $('tTemplate').value = t.template || '{prompt}';
     $('tSystem').value = t.system_prompt || '';
@@ -612,6 +614,7 @@ async function startTeacher() {
     corpus_path: $('tCorpus').value.trim(),
     corpus_target: parseInt($('tTarget').value, 10) || 0,
     prompts_path: $('tPrompts').value.trim(),
+    prompts_count: parseInt($('tCount').value, 10) || 0,
     workers: parseInt($('tWorkers').value, 10) || 8,
     system_prompt: $('tSystem').value,
     template: $('tTemplate').value,
