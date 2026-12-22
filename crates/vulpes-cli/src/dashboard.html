@@ -240,6 +240,8 @@
     <div class="form-actions">
       <button id="btnTrainStart" class="btn primary">▶ Обучить на корпусе учителя</button>
       <button id="btnTrainStop" class="btn danger">■ Остановить обучение</button>
+      <button id="btnViewBase" class="btn">График: база</button>
+      <button id="btnViewSft" class="btn">График: SFT</button>
       <span id="trainMsg" class="msg"></span>
     </div>
   </div>
@@ -693,6 +695,13 @@ async function stopTrain() {
   poll();
 }
 
+async function setView(v) {
+  try {
+    await fetch('/api/view', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ view: v }) });
+  } catch (e) {}
+  poll();
+}
+
 async function poll() {
   try {
     const r = await fetch('/api/state', { cache: 'no-store' });
@@ -714,6 +723,8 @@ $('btnStart').addEventListener('click', startTeacher);
 $('btnStop').addEventListener('click', stopTeacher);
 $('btnTrainStart').addEventListener('click', startTrain);
 $('btnTrainStop').addEventListener('click', stopTrain);
+$('btnViewBase').addEventListener('click', () => setView('base'));
+$('btnViewSft').addEventListener('click', () => setView('sft'));
 window.addEventListener('resize', () => { if (state) { drawLossChart(state.rows || [], state.log.target); drawLrChart(state.rows || []); } });
 poll();
 </script>

@@ -17,6 +17,8 @@ use vulpes_corpus::json::{quote, Json};
 const HTML: &str = include_str!("dashboard.html");
 const TEACHER_CONFIG_PATH: &str = "models/_dashboard_config.json";
 const TEACHER_LOG_PATH: &str = "models/teacher_ui.log";
+const SFT_LOG_PATH: &str = "models/ru_sft.log";
+const SFT_CSV_PATH: &str = "models/ru_sft.csv";
 
 pub struct DashConfig {
     pub csv: PathBuf,
@@ -320,6 +322,8 @@ struct DashState {
     corpus_cache: Mutex<Option<CorpusCache>>,
     teacher: Mutex<TeacherRuntime>,
     train: Mutex<TrainRuntime>,
+    /// Which run the charts show: "base" (CLI --log/--csv) or "sft" (models/ru_sft.*).
+    view: Mutex<String>,
 }
 
 /// One row of the unified series: [step, loss, lr, val_loss].
@@ -561,8 +565,14 @@ fn num_opt(v: Option<f64>, prec: usize) -> String {
 }
 
 fn snapshot(state: &DashState) -> String {
-    let (csv_rows, csv_exists, csv_age) = parse_csv(&state.cfg.csv);
-    let log = parse_log(&state.cfg.log);
+    let view = state.view.lock().unwrap().clone();
+    let (log_path, csv_path) = if view == "sft" {
+        (PathBuf::from(SFT_LOG_PATH), PathBuf::from(SFT_CSV_PATH))
+    } else {
+        (state.cfg.log.clone(), state.cfg.csv.clone())
+    };
+    let (csv_rows, csv_exists, csv_age) = parse_csv(&csv_path);
+    let log = parse_log(&log_path);
     // While the live log has step lines, it is the current run: show it; the CSV
     // is written only when a run finishes (or is left over from a previous run).
     let (rows, source) = if !log.rows.is_empty() {
@@ -575,8 +585,8 @@ fn snapshot(state: &DashState) -> String {
     let mut s = String::with_capacity(4096 + rows.len() * 48);
     s.push('{');
     s.push_str(&format!("\"time\":{:.3},", SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)));
-    s.push_str("\"csv\":{");
-    s.push_str(&format!("\"path\":{},\"exists\":{},\"age_s\":{:.2},\"rows\":[", quote(&state.cfg.csv.display().to_string()), csv_exists, csv_age));
+    s.push_str(&format!("\"view\":{},\"csv\":{{", quote(&view)));
+    s.push_str(&format!("\"path\":{},\"exists\":{},\"age_s\":{:.2},\"rows\":[", quote(&csv_path.display().to_string()), csv_exists, csv_age));
     for (i, (step, loss, lr, val)) in csv_rows.iter().enumerate() {
         if i > 0 {
             s.push(',');
@@ -596,7 +606,7 @@ fn snapshot(state: &DashState) -> String {
     s.push_str("\"log\":{");
     s.push_str(&format!(
         "\"path\":{},\"exists\":{},\"age_s\":{:.2},\"status\":{},\"step\":{},\"target\":{},\"loss\":{},\"ppl\":{},\"lr\":{},\"tok_s\":{},\"seconds\":{},\"val_step\":{},\"val_loss\":{},\"val_ppl\":{},\"last_checkpoint\":{},",
-        quote(&state.cfg.log.display().to_string()),
+        quote(&log_path.display().to_string()),
         log.exists,
         log.age_s,
         quote(log.status),
@@ -787,6 +797,20 @@ fn handle(mut stream: TcpStream, state: Arc<DashState>) {
         let _ = write_response(&mut stream, 200, "application/json; charset=utf-8", br#"{"ok":true}"#);
         return;
     }
+    if method == "POST" && path == "/api/view" {
+        let text = String::from_utf8_lossy(&body);
+        let v = Json::parse(&text).ok().and_then(|j| j.get("view").and_then(|x| x.as_str()).map(|s| s.to_string()));
+        match v.as_deref() {
+            Some("base") | Some("sft") => {
+                *state.view.lock().unwrap() = v.unwrap();
+                let _ = write_response(&mut stream, 200, "application/json; charset=utf-8", br#"{"ok":true}"#);
+            }
+            _ => {
+                let _ = write_response(&mut stream, 400, "application/json; charset=utf-8", br#"{"ok":false,"error":"view must be base or sft"}"#);
+            }
+        }
+        return;
+    }
     let _ = write_response(&mut stream, 405, "text/plain; charset=utf-8", b"method not allowed");
 }
 
@@ -863,13 +887,14 @@ fn train_start(state: &DashState, body: &[u8]) -> (u16, String) {
         return (400, format!("{{\"ok\":false,\"error\":{}}}", quote(&format!("copy base: {}", e))));
     }
     let _ = std::fs::remove_file(format!("{}.opt", init));
-    // 3. Spawn training; its stderr/CSV are the dashboard's live log/CSV.
-    if let Some(dir) = state.cfg.log.parent() {
+    // 3. Spawn training into dedicated SFT log/CSV (never clobbers the base run).
+    let log_path = PathBuf::from(SFT_LOG_PATH);
+    if let Some(dir) = log_path.parent() {
         if !dir.as_os_str().is_empty() {
             let _ = std::fs::create_dir_all(dir);
         }
     }
-    let log = match OpenOptions::new().create(true).write(true).truncate(true).open(&state.cfg.log) {
+    let log = match OpenOptions::new().create(true).write(true).truncate(true).open(&log_path) {
         Ok(f) => f,
         Err(e) => return (400, format!("{{\"ok\":false,\"error\":{}}}", quote(&format!("open log: {}", e)))),
     };
@@ -906,7 +931,7 @@ fn train_start(state: &DashState, body: &[u8]) -> (u16, String) {
         "--patience",
         "8",
         "--log",
-        &state.cfg.csv.display().to_string(),
+        SFT_CSV_PATH,
         "--out",
         &cfg.train_out,
     ]);
@@ -921,6 +946,7 @@ fn train_start(state: &DashState, body: &[u8]) -> (u16, String) {
             let pid = child.id();
             tr.child = Some(child);
             tr.exit = None;
+            *state.view.lock().unwrap() = "sft".into();
             (200, format!("{{\"ok\":true,\"pid\":{}}}", pid))
         }
         Err(e) => (400, format!("{{\"ok\":false,\"error\":{}}}", quote(&format!("запуск обучения: {}", e)))),
@@ -1037,6 +1063,7 @@ pub fn serve(cfg: DashConfig) -> Result<(), String> {
             log_path: PathBuf::from(TEACHER_LOG_PATH),
         }),
         train: Mutex::new(TrainRuntime { child: None, exit: None }),
+        view: Mutex::new("base".into()),
     });
     for conn in listener.incoming() {
         match conn {
@@ -1120,6 +1147,7 @@ done: final loss 1.8729, steps 650..2000 in 930.6s, saved models/s.vpm
                 log_path: dir.join("teacher.log"),
             }),
             train: Mutex::new(TrainRuntime { child: None, exit: None }),
+            view: Mutex::new("base".into()),
         };
         let snap = snapshot(&st);
         let j = Json::parse(&snap).expect("snapshot JSON");
