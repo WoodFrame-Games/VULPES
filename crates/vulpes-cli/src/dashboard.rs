@@ -4,15 +4,19 @@
 //! No external crates, no external assets.
 
 use std::collections::BTreeMap;
+use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use vulpes_corpus::json::{quote, Json};
 
 const HTML: &str = include_str!("dashboard.html");
+const TEACHER_CONFIG_PATH: &str = "models/_dashboard_config.json";
+const TEACHER_LOG_PATH: &str = "models/teacher_ui.log";
 
 pub struct DashConfig {
     pub csv: PathBuf,
@@ -25,14 +29,216 @@ pub struct DashConfig {
 }
 
 struct CorpusCache {
-    key: (u64, u128),
+    key: (String, u64, u128),
     stories: u64,
     tokens: u64,
+}
+
+/// Settings for the teacher corpus generator, editable from the dashboard UI.
+#[derive(Clone)]
+struct TeacherConfig {
+    url: String,
+    api_key: String,
+    model: String,
+    corpus_path: String,
+    corpus_target: u64,
+    prompts_path: String,
+    workers: usize,
+    system_prompt: String,
+    template: String,
+}
+
+impl Default for TeacherConfig {
+    fn default() -> Self {
+        Self {
+            url: "https://api.samp.team/v1".into(),
+            api_key: String::new(),
+            model: "deepseek-v4.1-flash-1214".into(),
+            corpus_path: r"C:\Work\Minerva\training\data\teacher_deepseek_ru.jsonl".into(),
+            corpus_target: 100_000,
+            prompts_path: r"models\ru_sft_prompts.jsonl".into(),
+            workers: 8,
+            system_prompt: "Ты — учитель для маленькой языковой модели. Отвечай по-русски просто, понятно и кратко (3–6 предложений), без лишних рассуждений и без вопросов к пользователю.".into(),
+            template: "{prompt}".into(),
+        }
+    }
+}
+
+impl TeacherConfig {
+    fn load(path: &Path) -> Option<Self> {
+        let bytes = std::fs::read(path).ok()?;
+        let j = Json::parse(&String::from_utf8_lossy(&bytes)).ok()?;
+        let mut c = TeacherConfig::default();
+        let s = |k: &str| j.get(k).and_then(|v| v.as_str()).map(|x| x.to_string());
+        if let Some(v) = s("url") { c.url = v; }
+        if let Some(v) = s("api_key") { c.api_key = v; }
+        if let Some(v) = s("model") { c.model = v; }
+        if let Some(v) = s("corpus_path") { c.corpus_path = v; }
+        if let Some(v) = j.get("corpus_target").and_then(|v| v.as_u64()) { c.corpus_target = v; }
+        if let Some(v) = s("prompts_path") { c.prompts_path = v; }
+        if let Some(v) = j.get("workers").and_then(|v| v.as_u64()) { c.workers = v as usize; }
+        if let Some(v) = s("system_prompt") { c.system_prompt = v; }
+        if let Some(v) = s("template") { c.template = v; }
+        Some(c)
+    }
+
+    fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(dir) = path.parent() {
+            if !dir.as_os_str().is_empty() {
+                std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {}", dir.display(), e))?;
+            }
+        }
+        let body = format!(
+            "{{\n  \"url\": {},\n  \"api_key\": {},\n  \"model\": {},\n  \"corpus_path\": {},\n  \"corpus_target\": {},\n  \"prompts_path\": {},\n  \"workers\": {},\n  \"system_prompt\": {},\n  \"template\": {}\n}}\n",
+            quote(&self.url),
+            quote(&self.api_key),
+            quote(&self.model),
+            quote(&self.corpus_path),
+            self.corpus_target,
+            quote(&self.prompts_path),
+            self.workers,
+            quote(&self.system_prompt),
+            quote(&self.template)
+        );
+        std::fs::write(path, body).map_err(|e| format!("write {}: {}", path.display(), e))
+    }
+}
+
+struct TeacherRuntime {
+    cfg: TeacherConfig,
+    child: Option<Child>,
+    exit: Option<String>,
+    log_path: PathBuf,
+}
+
+impl TeacherRuntime {
+    fn refresh(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(st)) => {
+                    self.exit = Some(format!("{}", st));
+                    self.child = None;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.exit = Some(format!("wait error: {}", e));
+                    self.child = None;
+                }
+            }
+        }
+    }
+
+    fn running(&mut self) -> Option<u32> {
+        self.refresh();
+        self.child.as_ref().map(|c| c.id())
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                let pid = child.id().to_string();
+                let _ = Command::new("taskkill")
+                    .args(["/PID", &pid, "/T", "/F"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(0x0800_0000)
+                    .status();
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            self.exit = Some("stopped".into());
+        }
+    }
+
+    fn start(&mut self) -> Result<u32, String> {
+        if let Some(pid) = self.running() {
+            return Err(format!("учитель уже запущен (PID {})", pid));
+        }
+        let c = &self.cfg;
+        if !(c.url.starts_with("http://") || c.url.starts_with("https://")) {
+            return Err("эндпоинт должен начинаться с http:// или https://".into());
+        }
+        if c.model.trim().is_empty() {
+            return Err("укажите модель".into());
+        }
+        if c.corpus_path.trim().is_empty() {
+            return Err("укажите путь к корпусу".into());
+        }
+        if c.prompts_path.trim().is_empty() {
+            return Err("укажите путь к файлу промптов".into());
+        }
+        if c.corpus_target == 0 {
+            return Err("цель корпуса должна быть больше 0".into());
+        }
+        let exe = std::env::current_exe().map_err(|e| format!("current_exe: {}", e))?;
+        if let Some(dir) = self.log_path.parent() {
+            if !dir.as_os_str().is_empty() {
+                std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {}", dir.display(), e))?;
+            }
+        }
+        let log = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&self.log_path)
+            .map_err(|e| format!("open {}: {}", self.log_path.display(), e))?;
+        let log2 = log.try_clone().map_err(|e| format!("clone log: {}", e))?;
+        let mut cmd = Command::new(exe);
+        cmd.arg("corpus")
+            .arg("gen")
+            .arg("--prompts")
+            .arg(&c.prompts_path)
+            .arg("--out")
+            .arg(&c.corpus_path)
+            .arg("--target-tokens")
+            .arg(c.corpus_target.to_string())
+            .arg("--workers")
+            .arg(c.workers.clamp(1, 32).to_string())
+            .arg("--log-every")
+            .arg("25")
+            .arg("--url")
+            .arg(&c.url)
+            .arg("--model-name")
+            .arg(&c.model)
+            .arg("--chat")
+            .arg("--min-chars")
+            .arg("40")
+            .arg("--retries")
+            .arg("12")
+            .arg("--retry-delay-ms")
+            .arg("2000")
+            .arg("--timeout")
+            .arg("120");
+        if !c.api_key.trim().is_empty() {
+            cmd.env("VULPES_TEACHER_KEY", &c.api_key);
+            cmd.arg("--api-key-env").arg("VULPES_TEACHER_KEY");
+        }
+        if !c.system_prompt.trim().is_empty() {
+            cmd.arg("--system").arg(&c.system_prompt);
+        }
+        if !c.template.trim().is_empty() {
+            cmd.arg("--template").arg(&c.template);
+        }
+        cmd.stdin(Stdio::null()).stdout(Stdio::from(log)).stderr(Stdio::from(log2));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let child = cmd.spawn().map_err(|e| format!("запуск учителя: {}", e))?;
+        let pid = child.id();
+        self.child = Some(child);
+        self.exit = None;
+        Ok(pid)
+    }
 }
 
 struct DashState {
     cfg: DashConfig,
     corpus_cache: Mutex<Option<CorpusCache>>,
+    teacher: Mutex<TeacherRuntime>,
 }
 
 /// One row of the unified series: [step, loss, lr, val_loss].
@@ -235,15 +441,15 @@ fn parse_log(path: &Path) -> LogInfo {
     info
 }
 
-fn corpus_stats(state: &DashState) -> Option<(u64, u64, f64)> {
-    let path = state.cfg.corpus.as_ref()?;
+fn corpus_stats(state: &DashState, path: &Path) -> Option<(u64, u64, f64)> {
     let (len, mtime) = file_meta(path)?;
     let nanos = mtime.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let age = age_secs(mtime);
+    let key = (path.display().to_string(), len, nanos);
     {
         let guard = state.corpus_cache.lock().unwrap();
         if let Some(c) = guard.as_ref() {
-            if c.key == (len, nanos) {
+            if c.key == key {
                 return Some((c.stories, c.tokens, age));
             }
         }
@@ -262,7 +468,7 @@ fn corpus_stats(state: &DashState) -> Option<(u64, u64, f64)> {
         tokens += j.get("tokens").and_then(|v| v.as_u64()).unwrap_or(0);
     }
     let mut guard = state.corpus_cache.lock().unwrap();
-    *guard = Some(CorpusCache { key: (len, nanos), stories, tokens });
+    *guard = Some(CorpusCache { key, stories, tokens });
     Some((stories, tokens, age))
 }
 
@@ -341,18 +547,60 @@ fn snapshot(state: &DashState) -> String {
         s.push_str(&quote(line));
     }
     s.push_str("]},");
-    // corpus
-    if let Some((stories, tokens, age)) = corpus_stats(state) {
-        let path = state.cfg.corpus.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
-        s.push_str(&format!(
-            "\"corpus\":{{\"path\":{},\"exists\":true,\"stories\":{},\"tokens\":{},\"target\":{},\"age_s\":{:.2}}}",
-            quote(&path), stories, tokens, state.cfg.corpus_target, age
-        ));
-    } else if let Some(p) = &state.cfg.corpus {
-        s.push_str(&format!("\"corpus\":{{\"path\":{},\"exists\":false,\"stories\":0,\"tokens\":0,\"target\":{},\"age_s\":0}}", quote(&p.display().to_string()), state.cfg.corpus_target));
+    // corpus: path/target come from the editable teacher config (fallback: CLI args)
+    let (corpus_path, corpus_target, teacher_json) = {
+        let mut tr = state.teacher.lock().unwrap();
+        let running_pid = tr.running();
+        let tc = tr.cfg.clone();
+        let exit = tr.exit.clone();
+        let log_path = tr.log_path.clone();
+        let log_tail: Vec<String> = std::fs::read(&log_path)
+            .map(|b| {
+                let t = String::from_utf8_lossy(&b);
+                let lines: Vec<String> = t.lines().filter(|l| !l.trim().is_empty()).map(|l| l.trim_end_matches('\r').to_string()).collect();
+                lines[lines.len().saturating_sub(12)..].to_vec()
+            })
+            .unwrap_or_default();
+        let path = if !tc.corpus_path.trim().is_empty() {
+            PathBuf::from(&tc.corpus_path)
+        } else {
+            state.cfg.corpus.clone().unwrap_or_default()
+        };
+        let target = if tc.corpus_target > 0 { tc.corpus_target } else { state.cfg.corpus_target };
+        let tj = format!(
+            "\"teacher\":{{\"running\":{},\"pid\":{},\"exit\":{},\"url\":{},\"model\":{},\"corpus_path\":{},\"corpus_target\":{},\"prompts_path\":{},\"workers\":{},\"system_prompt\":{},\"template\":{},\"has_key\":{},\"log_tail\":[{}]}}",
+            running_pid.is_some(),
+            running_pid.map(|p| p.to_string()).unwrap_or_else(|| "null".into()),
+            exit.as_ref().map(|e| quote(e)).unwrap_or_else(|| "null".into()),
+            quote(&tc.url),
+            quote(&tc.model),
+            quote(&tc.corpus_path),
+            tc.corpus_target,
+            quote(&tc.prompts_path),
+            tc.workers,
+            quote(&tc.system_prompt),
+            quote(&tc.template),
+            !tc.api_key.trim().is_empty(),
+            log_tail.iter().map(|l| quote(l)).collect::<Vec<_>>().join(",")
+        );
+        (path, target, tj)
+    };
+    if !corpus_path.as_os_str().is_empty() {
+        if let Some((stories, tokens, age)) = corpus_stats(state, &corpus_path) {
+            s.push_str(&format!(
+                "\"corpus\":{{\"path\":{},\"exists\":true,\"stories\":{},\"tokens\":{},\"target\":{},\"age_s\":{:.2}}},",
+                quote(&corpus_path.display().to_string()), stories, tokens, corpus_target, age
+            ));
+        } else {
+            s.push_str(&format!(
+                "\"corpus\":{{\"path\":{},\"exists\":false,\"stories\":0,\"tokens\":0,\"target\":{},\"age_s\":0}},",
+                quote(&corpus_path.display().to_string()), corpus_target
+            ));
+        }
     } else {
-        s.push_str("\"corpus\":null");
+        s.push_str("\"corpus\":null,");
     }
+    s.push_str(&teacher_json);
     s.push('}');
     s
 }
@@ -361,38 +609,104 @@ fn handle(mut stream: TcpStream, state: Arc<DashState>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let mut buf = Vec::new();
-    let mut chunk = [0u8; 1024];
+    let mut chunk = [0u8; 4096];
+    let header_end;
     loop {
         match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
+            Ok(0) | Err(_) => return,
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
-                if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 65536 {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = pos;
                     break;
+                }
+                if buf.len() > 65536 {
+                    return;
                 }
             }
         }
     }
-    let head = String::from_utf8_lossy(&buf);
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let content_length: usize = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            if k.eq_ignore_ascii_case("content-length") {
+                v.trim().parse().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    let mut body = buf[header_end + 4..].to_vec();
+    while body.len() < content_length {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+        }
+    }
+    body.truncate(content_length);
     let first = head.lines().next().unwrap_or("");
     let mut parts = first.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("/");
     let path = target.split('?').next().unwrap_or("/");
-    if method != "GET" && method != "HEAD" {
-        let _ = write_response(&mut stream, 405, "text/plain; charset=utf-8", b"method not allowed");
+    let head_only = method == "HEAD";
+    if method == "GET" || method == "HEAD" {
+        if path == "/" || path == "/index.html" {
+            let _ = write_response(&mut stream, 200, "text/html; charset=utf-8", if head_only { b"" } else { HTML.as_bytes() });
+        } else if path == "/api/state" {
+            let snap = snapshot(&state);
+            let _ = write_response(&mut stream, 200, "application/json; charset=utf-8", if head_only { b"" } else { snap.as_bytes() });
+        } else if path == "/favicon.ico" {
+            let _ = write_response(&mut stream, 204, "image/x-icon", b"");
+        } else {
+            let _ = write_response(&mut stream, 404, "text/plain; charset=utf-8", b"not found");
+        }
         return;
     }
-    let head_only = method == "HEAD";
-    if path == "/" || path == "/index.html" {
-        let _ = write_response(&mut stream, 200, "text/html; charset=utf-8", if head_only { b"" } else { HTML.as_bytes() });
-    } else if path == "/api/state" {
-        let body = snapshot(&state);
-        let _ = write_response(&mut stream, 200, "application/json; charset=utf-8", if head_only { b"" } else { body.as_bytes() });
-    } else if path == "/favicon.ico" {
-        let _ = write_response(&mut stream, 204, "image/x-icon", b"");
-    } else {
-        let _ = write_response(&mut stream, 404, "text/plain; charset=utf-8", b"not found");
+    if method == "POST" && path == "/api/teacher/start" {
+        let (status, resp) = teacher_start(&state, &body);
+        let _ = write_response(&mut stream, status, "application/json; charset=utf-8", resp.as_bytes());
+        return;
+    }
+    if method == "POST" && path == "/api/teacher/stop" {
+        let mut tr = state.teacher.lock().unwrap();
+        tr.stop();
+        let _ = write_response(&mut stream, 200, "application/json; charset=utf-8", br#"{"ok":true}"#);
+        return;
+    }
+    let _ = write_response(&mut stream, 405, "text/plain; charset=utf-8", b"method not allowed");
+}
+
+fn teacher_start(state: &DashState, body: &[u8]) -> (u16, String) {
+    let text = String::from_utf8_lossy(body);
+    let Ok(j) = Json::parse(&text) else {
+        return (400, r#"{"ok":false,"error":"некорректный JSON"}"#.into());
+    };
+    let mut tr = state.teacher.lock().unwrap();
+    let mut cfg = tr.cfg.clone();
+    let s = |k: &str| j.get(k).and_then(|v| v.as_str()).map(|x| x.trim().to_string());
+    if let Some(v) = s("url") { cfg.url = v; }
+    if let Some(v) = s("api_key") {
+        if !v.is_empty() {
+            cfg.api_key = v;
+        }
+    }
+    if let Some(v) = s("model") { cfg.model = v; }
+    if let Some(v) = s("corpus_path") { cfg.corpus_path = v; }
+    if let Some(v) = j.get("corpus_target").and_then(|v| v.as_u64()) { cfg.corpus_target = v; }
+    if let Some(v) = s("prompts_path") { cfg.prompts_path = v; }
+    if let Some(v) = j.get("workers").and_then(|v| v.as_u64()) { cfg.workers = v as usize; }
+    if let Some(v) = j.get("system_prompt").and_then(|v| v.as_str()) { cfg.system_prompt = v.to_string(); }
+    if let Some(v) = j.get("template").and_then(|v| v.as_str()) { cfg.template = v.to_string(); }
+    tr.cfg = cfg;
+    if let Err(e) = tr.cfg.save(Path::new(TEACHER_CONFIG_PATH)) {
+        eprintln!("dashboard: save teacher config: {}", e);
+    }
+    match tr.start() {
+        Ok(pid) => (200, format!("{{\"ok\":true,\"pid\":{}}}", pid)),
+        Err(e) => (400, format!("{{\"ok\":false,\"error\":{}}}", quote(&e))),
     }
 }
 
@@ -400,6 +714,7 @@ fn write_response(stream: &mut TcpStream, status: u16, ctype: &str, body: &[u8])
     let reason = match status {
         200 => "OK",
         204 => "No Content",
+        400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
         _ => "Error",
@@ -429,7 +744,25 @@ pub fn serve(cfg: DashConfig) -> Result<(), String> {
     if cfg.open {
         open_browser(&url);
     }
-    let state = Arc::new(DashState { cfg, corpus_cache: Mutex::new(None) });
+    let mut teacher_cfg = TeacherConfig::load(Path::new(TEACHER_CONFIG_PATH)).unwrap_or_default();
+    if teacher_cfg.corpus_path.trim().is_empty() {
+        if let Some(c) = &cfg.corpus {
+            teacher_cfg.corpus_path = c.display().to_string();
+        }
+    }
+    if teacher_cfg.corpus_target == 0 && cfg.corpus_target > 0 {
+        teacher_cfg.corpus_target = cfg.corpus_target;
+    }
+    let state = Arc::new(DashState {
+        cfg,
+        corpus_cache: Mutex::new(None),
+        teacher: Mutex::new(TeacherRuntime {
+            cfg: teacher_cfg,
+            child: None,
+            exit: None,
+            log_path: PathBuf::from(TEACHER_LOG_PATH),
+        }),
+    });
     for conn in listener.incoming() {
         match conn {
             Ok(stream) => {
@@ -502,7 +835,16 @@ done: final loss 1.8729, steps 650..2000 in 930.6s, saved models/s.vpm
             port: 1,
             open: false,
         };
-        let st = DashState { cfg, corpus_cache: Mutex::new(None) };
+        let st = DashState {
+            cfg,
+            corpus_cache: Mutex::new(None),
+            teacher: Mutex::new(TeacherRuntime {
+                cfg: TeacherConfig::default(),
+                child: None,
+                exit: None,
+                log_path: dir.join("teacher.log"),
+            }),
+        };
         let snap = snapshot(&st);
         let j = Json::parse(&snap).expect("snapshot JSON");
         assert_eq!(j.get("source").and_then(|v| v.as_str()), Some("log"));

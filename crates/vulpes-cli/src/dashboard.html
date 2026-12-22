@@ -127,6 +127,27 @@
   pre.log .l-dim { color: #5d6f8f; }
   .paths { margin-top: 6px; font-size: 12px; color: #5d6f8f; font-family: Consolas, monospace; word-break: break-all; }
   .empty { color: var(--muted); font-size: 13px; padding: 20px 0; text-align: center; }
+  .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px 14px; }
+  .form-grid label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted); }
+  .form-grid label.wide { grid-column: 1 / -1; }
+  .form-grid input, .form-grid textarea {
+    background: #070d1a; border: 1px solid #1e2c4a; color: var(--text); border-radius: 8px;
+    padding: 8px 10px; font: 13px 'Segoe UI', system-ui, sans-serif; outline: none; width: 100%;
+  }
+  .form-grid input:focus, .form-grid textarea:focus { border-color: #38bdf8; box-shadow: 0 0 0 2px rgba(56,189,248,.15); }
+  .form-grid textarea { resize: vertical; min-height: 44px; }
+  .form-actions { display: flex; gap: 10px; align-items: center; margin-top: 12px; flex-wrap: wrap; }
+  .btn {
+    border: 1px solid var(--line); background: #13203a; color: var(--text); padding: 9px 16px;
+    border-radius: 10px; font-weight: 600; cursor: pointer; font-size: 13px;
+  }
+  .btn.primary { background: linear-gradient(90deg, #0ea5e9, #6366f1); border-color: transparent; color: #fff; }
+  .btn.danger { background: #3b1220; border-color: #7f1d1d; color: #fecaca; }
+  .btn:disabled { opacity: .45; cursor: default; }
+  .msg { font-size: 12.5px; color: var(--muted); }
+  .msg.err { color: var(--rose); }
+  .msg.ok { color: var(--lime); }
+  .teacher-log { height: 110px; margin-top: 10px; }
 </style>
 </head>
 <body>
@@ -175,6 +196,30 @@
       <div class="bar lime"><i id="corpusBar"></i></div>
       <div class="progress-row"><span id="corpusStories">—</span><span id="corpusPct">—</span></div>
     </div>
+  </div>
+
+  <div class="panel" id="teacherPanel">
+    <div class="panel-head">
+      <h2>Учитель · генерация корпуса</h2>
+      <div class="legend"><span id="teacherStatus">—</span></div>
+    </div>
+    <div class="form-grid">
+      <label>Эндпоинт<input id="tUrl" type="text" placeholder="https://api.samp.team/v1"></label>
+      <label>API-ключ<input id="tKey" type="password" placeholder="ключ не задан" autocomplete="off"></label>
+      <label>Модель<input id="tModel" type="text" placeholder="deepseek-v4.1-flash-1214"></label>
+      <label>Корпус учителя (jsonl)<input id="tCorpus" type="text"></label>
+      <label>Цель корпуса, токенов<input id="tTarget" type="number" min="1" step="1000"></label>
+      <label>Промпты (jsonl)<input id="tPrompts" type="text"></label>
+      <label>Воркеров<input id="tWorkers" type="number" min="1" max="32"></label>
+      <label>Шаблон запроса<input id="tTemplate" type="text" placeholder="{prompt}"></label>
+      <label class="wide">Системный промпт<textarea id="tSystem" rows="2"></textarea></label>
+    </div>
+    <div class="form-actions">
+      <button id="btnStart" class="btn primary">▶ Запустить учителя</button>
+      <button id="btnStop" class="btn danger">■ Остановить</button>
+      <span id="teacherMsg" class="msg"></span>
+    </div>
+    <pre class="log teacher-log" id="teacherLog"></pre>
   </div>
 
   <div class="panel">
@@ -227,6 +272,7 @@ const fmtLr = v => (v === null || v === undefined) ? '—' : Number(v).toExponen
 
 let state = null;
 let lossGeom = null;
+let teacherFilled = false;
 
 function pill(kind, text) {
   const p = $('statusPill');
@@ -488,6 +534,81 @@ function render(s) {
   drawLossChart(rows, target);
   drawLrChart(rows);
   renderLog(log.tail || []);
+  renderTeacher(s.teacher);
+}
+
+function renderTeacher(t) {
+  if (!t) return;
+  const running = !!t.running;
+  $('teacherStatus').textContent = running
+    ? `работает · PID ${t.pid}`
+    : (t.exit ? `остановлен (${t.exit})` : 'остановлен');
+  $('btnStart').disabled = running;
+  $('btnStop').disabled = !running;
+  if (!teacherFilled) {
+    $('tUrl').value = t.url || '';
+    $('tModel').value = t.model || '';
+    $('tCorpus').value = t.corpus_path || '';
+    $('tTarget').value = t.corpus_target || '';
+    $('tPrompts').value = t.prompts_path || '';
+    $('tWorkers').value = t.workers || 8;
+    $('tTemplate').value = t.template || '{prompt}';
+    $('tSystem').value = t.system_prompt || '';
+    $('tKey').placeholder = t.has_key ? 'ключ сохранён — оставьте пустым, чтобы не менять' : 'ключ не задан';
+    teacherFilled = true;
+  }
+  const el = $('teacherLog');
+  const tail = (t.log_tail || []).join('\n');
+  if (el.textContent !== tail) {
+    el.textContent = tail || 'журнал учителя пуст';
+    el.scrollTop = el.scrollHeight;
+  }
+}
+
+async function startTeacher() {
+  const msg = $('teacherMsg');
+  msg.className = 'msg';
+  msg.textContent = 'запускаю…';
+  const payload = {
+    url: $('tUrl').value.trim(),
+    api_key: $('tKey').value.trim(),
+    model: $('tModel').value.trim(),
+    corpus_path: $('tCorpus').value.trim(),
+    corpus_target: parseInt($('tTarget').value, 10) || 0,
+    prompts_path: $('tPrompts').value.trim(),
+    workers: parseInt($('tWorkers').value, 10) || 8,
+    system_prompt: $('tSystem').value,
+    template: $('tTemplate').value,
+  };
+  try {
+    const r = await fetch('/api/teacher/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    const j = await r.json();
+    if (j.ok) {
+      msg.className = 'msg ok';
+      msg.textContent = `учитель запущен (PID ${j.pid})`;
+      $('tKey').value = '';
+    } else {
+      msg.className = 'msg err';
+      msg.textContent = j.error || 'ошибка запуска';
+    }
+  } catch (e) {
+    msg.className = 'msg err';
+    msg.textContent = 'нет связи с сервером мониторинга';
+  }
+  poll();
+}
+
+async function stopTeacher() {
+  const msg = $('teacherMsg');
+  try {
+    await fetch('/api/teacher/stop', { method: 'POST' });
+    msg.className = 'msg';
+    msg.textContent = 'остановлен';
+  } catch (e) {
+    msg.className = 'msg err';
+    msg.textContent = 'нет связи с сервером мониторинга';
+  }
+  poll();
 }
 
 async function poll() {
@@ -507,6 +628,8 @@ async function poll() {
 
 $('lossChart').addEventListener('mousemove', onHover);
 $('lossChart').addEventListener('mouseleave', () => { $('tooltip').style.display = 'none'; });
+$('btnStart').addEventListener('click', startTeacher);
+$('btnStop').addEventListener('click', stopTeacher);
 window.addEventListener('resize', () => { if (state) { drawLossChart(state.rows || [], state.log.target); drawLrChart(state.rows || []); } });
 poll();
 </script>
