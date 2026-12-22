@@ -72,7 +72,7 @@ impl Default for GenConfig {
             system_prompt: None,
             user_template: "Continue the story that begins: {prompt}".into(),
             min_chars: 80,
-            retries: 4,
+            retries: 12,
         }
     }
 }
@@ -267,7 +267,12 @@ fn ask(cfg: &GenConfig, base_url: &str, prompt: &str, shared: &Shared) -> Option
             }
         }
         if attempt + 1 < retries {
-            let delay = cfg.retry_delay.saturating_mul(1u32 << attempt.min(6));
+            // Exponential backoff, capped at 60 s per attempt; with the default
+            // 12 retries a prompt survives ~8 minutes of rate limits/outages.
+            let delay = cfg
+                .retry_delay
+                .saturating_mul(1u32 << attempt.min(6))
+                .min(Duration::from_secs(60));
             if sleep_or_stop(shared, delay) {
                 return None;
             }

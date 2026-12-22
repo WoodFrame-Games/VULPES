@@ -167,7 +167,7 @@ fn help() {
       --llama-bin-dir C:\Work\llama.cpp\build-vulkan\bin [--ctx 2048] [--port 8091] [--threads 8] \
       [--extra-urls http://127.0.0.1:8092 --extra-workers 2]  (more teachers, e.g. a phone via Minerva)
       (remote teacher) --url http://127.0.0.1:8787/v1 --model-name claude-sonnet-5-6 \
-      --chat --system "Continue the story..." --api-key-env MY_KEY [--min-chars 80 --retries 4]
+      --chat --system "Continue the story..." --api-key-env MY_KEY [--min-chars 80 --retries 12]
   vulpes corpus chat --teacher teacher.jsonl --train-out models/teacher_train.txt \
       --val-out models/teacher_val.txt --val-count 40
   vulpes corpus fetch-ru --mb 2.0 --out models/corpus_ru.txt
@@ -603,7 +603,7 @@ fn corpus_gen_cmd(a: &Args) {
         }
     }
     cfg.min_chars = a.u("min-chars", 80);
-    cfg.retries = a.u("retries", 4).max(1);
+    cfg.retries = a.u("retries", 12).max(1);
     if let Some(s) = a.get("retry-delay-ms") {
         if let Ok(ms) = s.parse::<u64>() {
             cfg.retry_delay = Duration::from_millis(ms);
