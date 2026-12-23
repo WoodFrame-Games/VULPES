@@ -17,8 +17,51 @@ use vulpes_corpus::json::{quote, Json};
 const HTML: &str = include_str!("dashboard.html");
 const TEACHER_CONFIG_PATH: &str = "models/_dashboard_config.json";
 const TEACHER_LOG_PATH: &str = "models/teacher_ui.log";
+const TEACHER_PID_PATH: &str = "models/teacher_ui.pid";
 const SFT_LOG_PATH: &str = "models/ru_sft.log";
 const SFT_CSV_PATH: &str = "models/ru_sft.csv";
+
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let out = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {}", pid), "/NH"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .output();
+        match out {
+            Ok(o) => String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()),
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::path::Path::new(&format!("/proc/{}", pid)).exists()
+    }
+}
+
+fn read_pid_file() -> Option<u32> {
+    std::fs::read_to_string(TEACHER_PID_PATH).ok()?.trim().parse().ok()
+}
+
+fn kill_pid_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+    }
+}
 
 pub struct DashConfig {
     pub csv: PathBuf,
@@ -153,11 +196,13 @@ impl TeacherRuntime {
                 Ok(Some(st)) => {
                     self.exit = Some(format!("{}", st));
                     self.child = None;
+                    let _ = std::fs::remove_file(TEACHER_PID_PATH);
                 }
                 Ok(None) => {}
                 Err(e) => {
                     self.exit = Some(format!("wait error: {}", e));
                     self.child = None;
+                    let _ = std::fs::remove_file(TEACHER_PID_PATH);
                 }
             }
         }
@@ -165,25 +210,34 @@ impl TeacherRuntime {
 
     fn running(&mut self) -> Option<u32> {
         self.refresh();
-        self.child.as_ref().map(|c| c.id())
+        if let Some(c) = self.child.as_ref() {
+            return Some(c.id());
+        }
+        // Teacher may have been started outside the dashboard (CLI): use the pid file.
+        if let Some(pid) = read_pid_file() {
+            if pid_alive(pid) {
+                return Some(pid);
+            }
+            let _ = std::fs::remove_file(TEACHER_PID_PATH);
+        }
+        None
     }
 
     fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                let pid = child.id().to_string();
-                let _ = Command::new("taskkill")
-                    .args(["/PID", &pid, "/T", "/F"])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .creation_flags(0x0800_0000)
-                    .status();
-            }
+            kill_pid_tree(child.id());
             let _ = child.kill();
             let _ = child.wait();
+            let _ = std::fs::remove_file(TEACHER_PID_PATH);
             self.exit = Some("stopped".into());
+            return;
+        }
+        if let Some(pid) = read_pid_file() {
+            if pid_alive(pid) {
+                kill_pid_tree(pid);
+                self.exit = Some("stopped".into());
+            }
+            let _ = std::fs::remove_file(TEACHER_PID_PATH);
         }
     }
 
@@ -264,6 +318,7 @@ impl TeacherRuntime {
         }
         let child = cmd.spawn().map_err(|e| format!("запуск учителя: {}", e))?;
         let pid = child.id();
+        let _ = std::fs::write(TEACHER_PID_PATH, pid.to_string());
         self.child = Some(child);
         self.exit = None;
         Ok(pid)
