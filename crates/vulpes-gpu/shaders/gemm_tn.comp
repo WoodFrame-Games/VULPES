@@ -1,0 +1,91 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer A { float a[]; };
+layout(set = 0, binding = 1) readonly buffer B { float b[]; };
+layout(set = 0, binding = 2) buffer C { float c[]; };
+layout(push_constant) uniform P {
+    uint a_off; uint b_off; uint c_off;
+    uint M; uint N; uint K;
+    uint lda; uint ldb; uint ldc;
+    uint a_stride; uint b_stride; uint c_stride;
+    float alpha; float beta;
+} pc;
+shared float sA[16][64];
+shared float sB[16][64];
+
+// A is [K, M] row-major: tile 16 rows of K x 64 cols of M, stored sA[k][m]
+void load_a(uint a_base, uint m0, uint k0, uint tid) {
+    for (uint r = 0u; r < 4u; r++) {
+        uint idx = tid + r * 256u;
+        uint kk = idx >> 6;
+        uint row = idx & 63u;
+        uint gk = k0 + kk;
+        uint gm = m0 + row;
+        float av = 0.0;
+        if (gk < pc.K && gm < pc.M) av = a[a_base + gk * pc.lda + gm];
+        sA[kk][row] = av;
+    }
+}
+void load_b(uint b_base, uint n0, uint k0, uint tid) {
+    for (uint r = 0u; r < 4u; r++) {
+        uint idx = tid + r * 256u;
+        uint kk = idx >> 6;
+        uint col = idx & 63u;
+        uint gk = k0 + kk;
+        uint gn = n0 + col;
+        float bv = 0.0;
+        if (gk < pc.K && gn < pc.N) bv = b[b_base + gk * pc.ldb + gn];
+        sB[kk][col] = bv;
+    }
+}
+
+void main() {
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint tid = ly * 16u + lx;
+    uint m0 = gl_WorkGroupID.y * 64u;
+    uint n0 = gl_WorkGroupID.x * 64u;
+    uint z = gl_WorkGroupID.z;
+    uint a_base = pc.a_off + z * pc.a_stride;
+    uint b_base = pc.b_off + z * pc.b_stride;
+    uint c_base = pc.c_off + z * pc.c_stride;
+    float acc[16];
+    for (int i = 0; i < 16; i++) acc[i] = 0.0;
+    for (uint k0 = 0; k0 < pc.K; k0 += 16u) {
+        load_a(a_base, m0, k0, tid);
+        load_b(b_base, n0, k0, tid);
+        barrier();
+        uint r0 = ly * 4u;
+        uint c0 = lx * 4u;
+        for (uint kk = 0; kk < 16u; kk++) {
+            float b0 = sB[kk][c0];
+            float b1 = sB[kk][c0 + 1u];
+            float b2 = sB[kk][c0 + 2u];
+            float b3 = sB[kk][c0 + 3u];
+            for (uint r = 0; r < 4u; r++) {
+                float av = sA[kk][r0 + r];
+                acc[r * 4u + 0u] = fma(av, b0, acc[r * 4u + 0u]);
+                acc[r * 4u + 1u] = fma(av, b1, acc[r * 4u + 1u]);
+                acc[r * 4u + 2u] = fma(av, b2, acc[r * 4u + 2u]);
+                acc[r * 4u + 3u] = fma(av, b3, acc[r * 4u + 3u]);
+            }
+        }
+        barrier();
+    }
+    uint r0 = ly * 4u;
+    uint c0 = lx * 4u;
+    for (uint r = 0; r < 4u; r++) {
+        uint gm = m0 + r0 + r;
+        if (gm < pc.M) {
+            for (uint s = 0; s < 4u; s++) {
+                uint gn = n0 + c0 + s;
+                if (gn < pc.N) {
+                    uint off = c_base + gm * pc.ldc + gn;
+                    float v = pc.alpha * acc[r * 4u + s];
+                    if (pc.beta != 0.0) v += pc.beta * c[off];
+                    c[off] = v;
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,24 @@
+#version 450
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer Cos { float cs[]; };
+layout(set = 0, binding = 2) readonly buffer Sin { float sn[]; };
+layout(set = 0, binding = 3) buffer Y { float y[]; };
+layout(push_constant) uniform P { uint n; uint T; uint D; uint H; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint half_d = pc.D / 2u;
+    if (i < pc.n) {
+        uint k = i % half_d;
+        uint t0 = i / half_d;
+        uint t = t0 % pc.T;
+        uint bh = t0 / pc.T;
+        uint base = (bh * pc.T + t) * pc.D;
+        float c = cs[t * half_d + k];
+        float s = sn[t * half_d + k];
+        float x0 = x[base + k];
+        float x1 = x[base + k + half_d];
+        y[base + k] = x0 * c - x1 * s;
+        y[base + k + half_d] = x1 * c + x0 * s;
+    }
+}

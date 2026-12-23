@@ -1,6 +1,7 @@
 //! VULPES command line: tokenizer, train, distill, generate, export-gguf, inspect.
 
 mod dashboard;
+mod gpu_train;
 mod grammar;
 mod pool_alloc;
 mod server;
@@ -207,6 +208,8 @@ Model shape comes from flags or --config <k=v file>:
   --dim 256 --layers 4 --heads 8 --kv-heads 4 --ffn 704 --ctx 256
 Training: --steps 600 (absolute target step) --batch 8 --lr 3e-3 --warmup 50 --seed 1337 --alpha 0 --temp 2
           --workers N (0 = auto: batch workers, each single-threaded; 1 = one batch, threaded GEMMs)
+          --gpu (Vulkan compute backend: forward/backward/AdamW on the GPU; needs vulkan-1.dll, e.g. RTX 5060)
+          --gpu-micro-batch N (samples per GPU micro-batch, default 8; lower it if VRAM is tight)
           --save-every N (periodic checkpoint model+.opt; Ctrl+C stops after current step and saves)
           --save-best (also keep <out>.best.vpm + .opt at the lowest val loss); --patience N (early stop after N evals without val improvement)
           --resume model.vpm (weights + model.vpm.opt: AdamW m/v/t, schedule step, RNG — exact continuation)
@@ -890,7 +893,11 @@ fn train_cmd(argv: &[String]) {
     };
 
     ctrlc::install();
-    let report = train(&model, &mut c, &ds, &tcfg, None, val.as_ref(), opt_in, opt_out, Some(&mut ckpt));
+    let report = if a.has("gpu") {
+        gpu_train::run_gpu_train(&a, &model, &mut c, &ds, val.as_ref(), &tcfg, opt_in, opt_out, &mut ckpt)
+    } else {
+        train(&model, &mut c, &ds, &tcfg, None, val.as_ref(), opt_in, opt_out, Some(&mut ckpt))
+    };
     ctrlc::uninstall();
     drop(ckpt);
 

@@ -1,0 +1,36 @@
+#version 450
+#extension GL_EXT_shader_atomic_float : enable
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer W { float w[]; };
+layout(set = 0, binding = 2) readonly buffer Rstd { float rstd[]; };
+layout(set = 0, binding = 3) readonly buffer DOut { float dout[]; };
+layout(set = 0, binding = 4) buffer G { float g[]; };
+layout(set = 0, binding = 5) buffer DW { float dw[]; };
+layout(push_constant) uniform P { uint M; uint D; uint w_off; uint dw_off; } pc;
+shared float red[128];
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.M) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = row * pc.D;
+    float ssum = 0.0;
+    for (uint j = tid; j < pc.D; j += 128u) {
+        ssum += dout[base + j] * w[pc.w_off + j] * x[base + j];
+    }
+    red[tid] = ssum;
+    for (uint s = 64u; s > 0u; s >>= 1) {
+        barrier();
+        if (tid < s) red[tid] += red[tid + s];
+    }
+    barrier();
+    float s = red[0] / float(pc.D);
+    float r = rstd[row];
+    float r3s = r * r * r * s;
+    for (uint j = tid; j < pc.D; j += 128u) {
+        float xv = x[base + j];
+        float dv = dout[base + j];
+        g[base + j] += dv * w[pc.w_off + j] * r - xv * r3s;
+        atomicAdd(dw[pc.dw_off + j], dv * xv * r);
+    }
+}

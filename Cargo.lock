@@ -10,6 +10,7 @@ dependencies = [
  "vulpes-corpus",
  "vulpes-data",
  "vulpes-gguf",
+ "vulpes-gpu",
  "vulpes-nn",
  "vulpes-tokenizer",
  "vulpes-train",
@@ -41,6 +42,15 @@ dependencies = [
  "vulpes-core",
  "vulpes-nn",
  "vulpes-tokenizer",
+]
+
+[[package]]
+name = "vulpes-gpu"
+version = "0.1.0"
+dependencies = [
+ "vulpes-core",
+ "vulpes-nn",
+ "vulpes-train",
 ]
 
 [[package]]

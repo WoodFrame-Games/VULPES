@@ -16,3 +16,4 @@ vulpes-gguf = { path = "../vulpes-gguf" }
 vulpes-data = { path = "../vulpes-data" }
 vulpes-train = { path = "../vulpes-train" }
 vulpes-corpus = { path = "../vulpes-corpus" }
+vulpes-gpu = { path = "../vulpes-gpu" }

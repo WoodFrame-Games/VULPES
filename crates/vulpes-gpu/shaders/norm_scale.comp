@@ -1,0 +1,22 @@
+#version 450
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Partial { float partial[]; };
+layout(set = 0, binding = 1) buffer Scale { float scale[]; };
+layout(push_constant) uniform P { uint n; float clip; } pc;
+shared float red[256];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    float s = 0.0;
+    for (uint i = tid; i < pc.n; i += 256u) s += partial[i];
+    red[tid] = s;
+    for (uint k = 128u; k > 0u; k >>= 1) {
+        barrier();
+        if (tid < k) red[tid] += red[tid + k];
+    }
+    if (tid == 0u) {
+        float norm = sqrt(red[0]);
+        float sc = 1.0;
+        if (pc.clip > 0.0 && norm > pc.clip) sc = pc.clip / norm;
+        scale[0] = sc;
+    }
+}

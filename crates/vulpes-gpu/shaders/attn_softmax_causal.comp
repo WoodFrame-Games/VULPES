@@ -1,0 +1,22 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer P { float p[]; };
+layout(push_constant) uniform Pc { uint rows; uint T; } pc;
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row < pc.rows) {
+        uint i = row % pc.T;
+        uint base = row * pc.T;
+        float mx = -3.0e38;
+        for (uint j = 0u; j <= i; j++) mx = max(mx, p[base + j]);
+        float sum = 0.0;
+        for (uint j = 0u; j <= i; j++) {
+            float e = exp(p[base + j] - mx);
+            p[base + j] = e;
+            sum += e;
+        }
+        float inv = 1.0 / sum;
+        for (uint j = 0u; j <= i; j++) p[base + j] *= inv;
+        for (uint j = i + 1u; j < pc.T; j++) p[base + j] = 0.0;
+    }
+}

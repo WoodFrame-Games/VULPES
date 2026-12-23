@@ -1,0 +1,14 @@
+#version 450
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer W { float w[]; };
+layout(set = 0, binding = 1) readonly buffer Ids { uint ids[]; };
+layout(set = 0, binding = 2) buffer Y { float y[]; };
+layout(push_constant) uniform P { uint n; uint D; uint w_off; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < pc.n) {
+        uint t = i / pc.D;
+        uint j = i - t * pc.D;
+        y[i] = w[pc.w_off + ids[t] * pc.D + j];
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "vulpes-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+vulpes-core = { path = "../vulpes-core" }
+vulpes-nn = { path = "../vulpes-nn" }
+vulpes-train = { path = "../vulpes-train" }

@@ -69,6 +69,22 @@ impl AdamW {
         Self { m, v, t: 0, beta1: 0.9, beta2: 0.95, eps: 1e-8, wd }
     }
 
+    pub fn t(&self) -> u32 {
+        self.t
+    }
+
+    pub fn m_v(&self) -> (&[Vec<f32>], &[Vec<f32>]) {
+        (&self.m, &self.v)
+    }
+
+    pub fn m_v_mut(&mut self) -> (&mut Vec<Vec<f32>>, &mut Vec<Vec<f32>>) {
+        (&mut self.m, &mut self.v)
+    }
+
+    pub fn set_t(&mut self, t: u32) {
+        self.t = t;
+    }
+
     pub fn step(&mut self, ctx: &mut Ctx, params: &[usize], lr: f32) {
         self.t += 1;
         let b1 = self.beta1;
@@ -257,7 +273,7 @@ impl<'a> Teacher<'a> {
     }
 }
 
-fn lr_at(step: usize, cfg: &TrainConfig) -> f32 {
+pub fn lr_at(step: usize, cfg: &TrainConfig) -> f32 {
     if cfg.warmup > 0 && step < cfg.warmup {
         return cfg.lr * (step + 1) as f32 / cfg.warmup as f32;
     }

@@ -1,0 +1,45 @@
+#version 450
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer Logits { float logits[]; };
+layout(set = 0, binding = 1) readonly buffer Targets { uint targets[]; };
+layout(set = 0, binding = 2) buffer Probs { float probs[]; };
+layout(set = 0, binding = 3) buffer LossRows { float loss_rows[]; };
+layout(push_constant) uniform P { uint M; uint V; uint loss_off; } pc;
+shared float red[128];
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.M) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = row * pc.V;
+    float mx = -3.0e38;
+    for (uint j = tid; j < pc.V; j += 128u) mx = max(mx, logits[base + j]);
+    red[tid] = mx;
+    for (uint s = 64u; s > 0u; s >>= 1) {
+        barrier();
+        if (tid < s) red[tid] = max(red[tid], red[tid + s]);
+    }
+    barrier();
+    mx = red[0];
+    // All threads must read red[0] before anyone overwrites red[tid] with the sum.
+    barrier();
+    // Read the target logit before pass 2 (probs may alias logits).
+    float tgt_logit = logits[base + targets[row]];
+    float sum = 0.0;
+    for (uint j = tid; j < pc.V; j += 128u) {
+        float e = exp(logits[base + j] - mx);
+        probs[base + j] = e;
+        sum += e;
+    }
+    red[tid] = sum;
+    for (uint s = 64u; s > 0u; s >>= 1) {
+        barrier();
+        if (tid < s) red[tid] += red[tid + s];
+    }
+    barrier();
+    float lse = mx + log(red[0]);
+    float inv = 1.0 / red[0];
+    for (uint j = tid; j < pc.V; j += 128u) probs[base + j] *= inv;
+    if (tid == 0u) {
+        loss_rows[pc.loss_off + row] = lse - tgt_logit;
+    }
+}

@@ -1,0 +1,30 @@
+#version 450
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer W { float w[]; };
+layout(set = 0, binding = 2) buffer Y { float y[]; };
+layout(set = 0, binding = 3) buffer Rstd { float rstd[]; };
+layout(push_constant) uniform P { uint M; uint D; float eps; uint w_off; } pc;
+shared float red[128];
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.M) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = row * pc.D;
+    float ss = 0.0;
+    for (uint j = tid; j < pc.D; j += 128u) {
+        float v = x[base + j];
+        ss += v * v;
+    }
+    red[tid] = ss;
+    for (uint s = 64u; s > 0u; s >>= 1) {
+        barrier();
+        if (tid < s) red[tid] += red[tid + s];
+    }
+    barrier();
+    float r = 1.0 / sqrt(red[0] / float(pc.D) + pc.eps);
+    if (tid == 0u) rstd[row] = r;
+    for (uint j = tid; j < pc.D; j += 128u) {
+        y[base + j] = x[base + j] * r * w[pc.w_off + j];
+    }
+}

@@ -9,6 +9,7 @@ members = [
     "crates/vulpes-train",
     "crates/vulpes-corpus",
     "crates/vulpes-cli",
+    "crates/vulpes-gpu",
 ]
 
 [workspace.package]

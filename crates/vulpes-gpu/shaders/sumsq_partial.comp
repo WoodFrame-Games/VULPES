@@ -1,0 +1,21 @@
+#version 450
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer G { float g[]; };
+layout(set = 0, binding = 1) buffer Partial { float partial[]; };
+layout(push_constant) uniform P { uint n; uint stride; } pc;
+shared float red[256];
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    float s = 0.0;
+    for (uint i = wg * 256u + tid; i < pc.n; i += pc.stride) {
+        float v = g[i];
+        s += v * v;
+    }
+    red[tid] = s;
+    for (uint k = 128u; k > 0u; k >>= 1) {
+        barrier();
+        if (tid < k) red[tid] += red[tid + k];
+    }
+    if (tid == 0u) partial[wg] = red[0];
+}

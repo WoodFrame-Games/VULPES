@@ -1,0 +1,18 @@
+#version 450
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Src { float src[]; };
+layout(set = 0, binding = 1) buffer Dst { float dst[]; };
+layout(push_constant) uniform P { uint n; uint S; uint T; uint H; uint D; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < pc.n) {
+        uint d = i % pc.D;
+        uint t0 = i / pc.D;
+        uint h = t0 % pc.H;
+        uint t1 = t0 / pc.H;
+        uint t = t1 % pc.T;
+        uint s = t1 / pc.T;
+        uint si = ((s * pc.H + h) * pc.T + t) * pc.D + d;
+        dst[i] = src[si];
+    }
+}
