@@ -655,9 +655,7 @@ fn snapshot(state: &DashState) -> String {
     if log.status != "done" {
         let pid_path = log_path.with_extension("pid");
         if let Some(pid) = std::fs::read_to_string(&pid_path).ok().and_then(|s| s.trim().parse::<u32>().ok()) {
-            if pid_alive(pid) {
-                log.status = "running";
-            }
+            log.status = if pid_alive(pid) { "running" } else { "idle" };
         }
     }
     // While the live log has step lines, it is the current run: show it; the CSV
