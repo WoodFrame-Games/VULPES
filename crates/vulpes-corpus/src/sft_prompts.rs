@@ -257,11 +257,15 @@ pub fn build_ru_sft_prompts(count: usize) -> Vec<String> {
                 push(s, &mut out, &mut seen);
             }
             _ => {
-                let s = match variant % 4 {
+                let s = match variant % 8 {
                     0 => format!("Придумай одно простое предложение, используя слова «{}» и «{}».", w, t),
                     1 => format!("Придумай короткую историю из 3–4 предложений, в которой встречаются слова «{}» и «{}».", w, t),
                     2 => format!("Задай вопрос со словами «{}» и «{}» и сам ответь на него.", w, t),
-                    _ => format!("Объясни, как связаны слова «{}» и «{}», в двух-трёх предложениях.", w, t),
+                    3 => format!("Объясни, как связаны слова «{}» и «{}», в двух-трёх предложениях.", w, t),
+                    4 => format!("Придумай загадку, в которой есть слова «{}» и «{}», и напиши отгадку.", w, t),
+                    5 => format!("Напиши короткий диалог из двух реплик со словами «{}» и «{}».", w, t),
+                    6 => format!("Придумай полезный совет на тему «{}», используя слово «{}».", t, w),
+                    _ => format!("Опиши ситуацию, в которой можно применить слово «{}», и свяжи её с темой «{}».", w, t),
                 };
                 push(s, &mut out, &mut seen);
             }
@@ -301,10 +305,10 @@ mod tests {
 
     #[test]
     fn builds_unique_prompts_without_arithmetic() {
-        let p = build_ru_sft_prompts(6000);
-        assert_eq!(p.len(), 6000);
+        let p = build_ru_sft_prompts(20000);
+        assert_eq!(p.len(), 20000);
         let uniq: HashSet<&String> = p.iter().collect();
-        assert_eq!(uniq.len(), 6000);
+        assert_eq!(uniq.len(), 20000);
         assert!(p.iter().any(|s| s.contains("Придумай короткую детскую историю")));
         assert!(p.iter().any(|s| s.contains("Что произойдёт, если")));
         assert!(p.iter().any(|s| s.contains("используя слова")));
