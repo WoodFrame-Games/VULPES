@@ -24,14 +24,6 @@ fn main() {
     gpu.write_f32(&bb, &b).unwrap();
     println!("write bb ok");
 
-    let nop_spv = include_bytes!("../shaders/nop.spv");
-    let nop_pipe = gpu.pipeline(nop_spv, 0).unwrap();
-    println!("nop pipeline ok: bind test");
-    gpu.begin().unwrap();
-    gpu.dispatch(&nop_pipe, &[], &[], [1, 1, 1]).unwrap();
-    gpu.submit().unwrap();
-    println!("nop dispatch ok");
-
     let spv = include_bytes!("../shaders/test_vecadd.spv");
     let pipe = gpu.pipeline(spv, 8).unwrap();
     println!("pipeline ok");
