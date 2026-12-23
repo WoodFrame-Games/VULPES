@@ -1,0 +1,22 @@
+# SFT-этап поверх 32M базы (19 слоёв, 32.41M).
+dim = 384
+layers = 19
+heads = 8
+kv-heads = 4
+ffn = 1024
+ctx = 384
+rope-base = 10000
+eps = 1e-5
+tie = 1
+
+steps = 800
+batch = 8
+lr = 5e-4
+warmup = 30
+min-lr-ratio = 0.1
+wd = 0.1
+clip = 1.0
+log-every = 20
+eval-every = 50
+seed = 1337
+mask-prompt = 1

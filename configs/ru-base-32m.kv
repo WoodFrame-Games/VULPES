@@ -1,0 +1,22 @@
+# 32M база: расширение ru-base-8m (4 слоя) до 19 слоёв (identity-вставка, 32.41M, ~124 МБ).
+# Данные: ru_base (Википедия 16.4M) + ru_wiki_more (ещё 20.8M) + ru_potato (13.2M) + ru_potato_more (20.7M) = 71.1M токенов.
+dim = 384
+layers = 19
+heads = 8
+kv-heads = 4
+ffn = 1024
+ctx = 384
+rope-base = 10000
+eps = 1e-5
+tie = 1
+
+steps = 23159
+batch = 8
+lr = 7e-4
+warmup = 300
+min-lr-ratio = 0.1
+wd = 0.1
+clip = 1.0
+log-every = 100
+eval-every = 4000
+seed = 1337
