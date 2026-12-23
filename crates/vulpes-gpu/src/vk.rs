@@ -318,6 +318,46 @@ struct BufferCopy {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+struct ExtensionProperties {
+    extension_name: [c_char; 256],
+    spec_version: u32,
+}
+
+#[repr(C)]
+struct PhysicalDeviceFeatures2 {
+    s_type: u32,
+    p_next: *const c_void,
+    features: [u32; 56],
+}
+
+#[repr(C)]
+struct PhysicalDeviceShaderFloat16Int8Features {
+    s_type: u32,
+    p_next: *const c_void,
+    shader_float16: u32,
+    shader_int8: u32,
+}
+
+#[repr(C)]
+struct PhysicalDevice16BitStorageFeatures {
+    s_type: u32,
+    p_next: *const c_void,
+    storage_buffer_16bit_access: u32,
+    uniform_and_storage_buffer_16bit_access: u32,
+    storage_push_constant_16: u32,
+    storage_input_output_16: u32,
+}
+
+#[repr(C)]
+struct PhysicalDeviceCooperativeMatrixFeaturesKHR {
+    s_type: u32,
+    p_next: *const c_void,
+    cooperative_matrix: u32,
+    cooperative_matrix_robust_buffer_access: u32,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct QueueFamilyProperties {
     queue_flags: u32,
@@ -336,6 +376,7 @@ macro_rules! pfn {
 pfn!(PfnCreateInstance, (*const InstanceCreateInfo, *const c_void, *mut usize) => VkResult);
 pfn!(PfnDestroyInstance, (usize, *const c_void) => ());
 pfn!(PfnEnumeratePhysicalDevices, (usize, *mut u32, *mut usize) => VkResult);
+pfn!(PfnEnumerateDeviceExtensionProperties, (usize, *const c_char, *mut u32, *mut ExtensionProperties) => VkResult);
 pfn!(PfnGetPhysicalDeviceQueueFamilyProperties, (usize, *mut u32, *mut QueueFamilyProperties) => ());
 pfn!(PfnGetPhysicalDeviceMemoryProperties, (usize, *mut PhysicalDeviceMemoryProperties) => ());
 pfn!(PfnGetPhysicalDeviceProperties, (usize, *mut u8) => ());
@@ -389,6 +430,7 @@ struct Fns {
     create_instance: PfnCreateInstance,
     destroy_instance: PfnDestroyInstance,
     enumerate_physical_devices: PfnEnumeratePhysicalDevices,
+    enumerate_device_extensions: PfnEnumerateDeviceExtensionProperties,
     get_queue_family_properties: PfnGetPhysicalDeviceQueueFamilyProperties,
     get_memory_properties: PfnGetPhysicalDeviceMemoryProperties,
     get_properties: PfnGetPhysicalDeviceProperties,
@@ -451,6 +493,7 @@ impl Fns {
             create_instance: load_sym(lib, "vkCreateInstance")?,
             destroy_instance: load_sym(lib, "vkDestroyInstance")?,
             enumerate_physical_devices: load_sym(lib, "vkEnumeratePhysicalDevices")?,
+            enumerate_device_extensions: load_sym(lib, "vkEnumerateDeviceExtensionProperties")?,
             get_queue_family_properties: load_sym(lib, "vkGetPhysicalDeviceQueueFamilyProperties")?,
             get_memory_properties: load_sym(lib, "vkGetPhysicalDeviceMemoryProperties")?,
             get_properties: load_sym(lib, "vkGetPhysicalDeviceProperties")?,
@@ -510,6 +553,7 @@ struct Inner {
     device_local_type: u32,
     host_visible_type: u32,
     device_name: String,
+    coop: bool,
 }
 
 unsafe impl Send for Inner {}
@@ -625,7 +669,7 @@ impl Gpu {
                 application_version: 1,
                 p_engine_name: app_name.as_ptr(),
                 engine_version: 1,
-                api_version: (1 << 22) | (1 << 12), // Vulkan 1.1
+                api_version: (1 << 22) | (3 << 12), // Vulkan 1.3 (cooperative matrix SPIR-V)
             };
             let ici = InstanceCreateInfo {
                 s_type: ST_INSTANCE_CREATE_INFO,
@@ -691,21 +735,80 @@ impl Gpu {
                 queue_count: 1,
                 p_queue_priorities: &prio,
             };
-            let dci = DeviceCreateInfo {
-                s_type: ST_DEVICE_CREATE_INFO,
+            // Enable cooperative matrix + fp16 arithmetic if the device exposes them.
+            let mut ext_count = 0u32;
+            let mut have_coop = false;
+            if (fns.enumerate_device_extensions)(physical, std::ptr::null(), &mut ext_count, std::ptr::null_mut()) == VK_SUCCESS && ext_count > 0 {
+                let mut exts = vec![ExtensionProperties { extension_name: [0; 256], spec_version: 0 }; ext_count as usize];
+                if (fns.enumerate_device_extensions)(physical, std::ptr::null(), &mut ext_count, exts.as_mut_ptr()) == VK_SUCCESS {
+                    let has = |name: &str| exts.iter().any(|e| {
+                        let bytes: Vec<u8> = e.extension_name.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+                        bytes == name.as_bytes()
+                    });
+                    have_coop = has("VK_KHR_cooperative_matrix") && has("VK_KHR_shader_float16_int8");
+                }
+            }
+            let ext_names: [CString; 2] = [
+                CString::new("VK_KHR_shader_float16_int8").unwrap(),
+                CString::new("VK_KHR_cooperative_matrix").unwrap(),
+            ];
+            let ext_ptrs: [*const c_char; 2] = [ext_names[0].as_ptr(), ext_names[1].as_ptr()];
+            let storage16_feat = PhysicalDevice16BitStorageFeatures {
+                s_type: 1000083000,
                 p_next: std::ptr::null(),
+                storage_buffer_16bit_access: 1,
+                uniform_and_storage_buffer_16bit_access: 0,
+                storage_push_constant_16: 0,
+                storage_input_output_16: 0,
+            };
+            let f16_feat = PhysicalDeviceShaderFloat16Int8Features {
+                s_type: 1000082000,
+                p_next: &storage16_feat as *const _ as *const c_void,
+                shader_float16: 1,
+                shader_int8: 0,
+            };
+            let coop_feat = PhysicalDeviceCooperativeMatrixFeaturesKHR {
+                s_type: 1000506000,
+                p_next: &f16_feat as *const _ as *const c_void,
+                cooperative_matrix: 1,
+                cooperative_matrix_robust_buffer_access: 0,
+            };
+            let features2 = PhysicalDeviceFeatures2 {
+                s_type: 1000059000,
+                p_next: &coop_feat as *const _ as *const c_void,
+                features: [0; 56],
+            };
+            let make_dci = |coop: bool| DeviceCreateInfo {
+                s_type: ST_DEVICE_CREATE_INFO,
+                p_next: if coop { &features2 as *const _ as *const c_void } else { std::ptr::null() },
                 flags: 0,
                 queue_create_info_count: 1,
                 p_queue_create_infos: &dqci,
                 enabled_layer_count: 0,
                 pp_enabled_layer_names: std::ptr::null(),
-                enabled_extension_count: 0,
-                pp_enabled_extension_names: std::ptr::null(),
+                enabled_extension_count: if coop { 2 } else { 0 },
+                pp_enabled_extension_names: if coop { ext_ptrs.as_ptr() } else { std::ptr::null() },
                 p_enabled_features: std::ptr::null(),
             };
             let mut device = 0usize;
-            let r = (fns.create_device)(physical, &dci, std::ptr::null(), &mut device);
-            if r != VK_SUCCESS {
+            let mut coop = false;
+            let mut r = VK_SUCCESS;
+            let dbg = std::env::var("VULPES_VK_DEBUG").is_ok();
+            if have_coop {
+                let dci = make_dci(true);
+                r = (fns.create_device)(physical, &dci, std::ptr::null(), &mut device);
+                if dbg { eprintln!("[vk] create_device(coop) -> {} device={}", r, device); }
+                if r == VK_SUCCESS {
+                    coop = true;
+                }
+            } else if dbg {
+                eprintln!("[vk] cooperative matrix extensions not found (ext_count={})", ext_count);
+            }
+            if !coop {
+                let dci = make_dci(false);
+                r = (fns.create_device)(physical, &dci, std::ptr::null(), &mut device);
+            }
+            if r != VK_SUCCESS || device == 0 {
                 (fns.destroy_instance)(instance, std::ptr::null());
                 return Err(format!("vkCreateDevice failed: {}", r));
             }
@@ -746,6 +849,7 @@ impl Gpu {
                 device_local_type,
                 host_visible_type,
                 device_name,
+                coop,
             });
 
             // Command pool + one command buffer.
@@ -828,6 +932,11 @@ impl Gpu {
 
     pub fn name(&self) -> &str {
         &self.inner.device_name
+    }
+
+    /// True if VK_KHR_cooperative_matrix + fp16 arithmetic are enabled.
+    pub fn has_coop(&self) -> bool {
+        self.inner.coop
     }
     pub fn raw_cmd(&self) -> usize {
         self.cmd

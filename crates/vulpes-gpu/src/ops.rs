@@ -428,7 +428,7 @@ pub fn attn_softmax_causal(gpu: &mut Gpu, k: &Kernels, p_buf: &Buffer, rows: usi
     let mut p = Vec::new();
     p.extend_from_slice(&u32b(rows as u32));
     p.extend_from_slice(&u32b(t as u32));
-    gpu.dispatch(&k.attn_softmax_causal, &[p_buf], &p, grid(rows, 64))
+    gpu.dispatch(&k.attn_softmax_causal, &[p_buf], &p, [rows.max(1) as u32, 1, 1])
 }
 
 pub fn attn_delta(
