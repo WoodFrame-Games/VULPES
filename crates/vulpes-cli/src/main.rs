@@ -71,6 +71,7 @@ fn main() {
         "chat" => chat_cmd(&argv[1..]),
         "serve" => serve_cmd(&argv[1..]),
         "export-gguf" => export_cmd(&argv[1..]),
+        "expand" => expand_cmd(&argv[1..]),
         "inspect" => inspect_cmd(&argv[1..]),
         "eval" => eval_cmd(&argv[1..]),
         "bench" => bench_cmd(&argv[1..]),
@@ -158,6 +159,8 @@ fn help() {
   vulpes serve   --model models/tiny-ru.vpm --tokenizer models/ru.vbt --port 8080
                  (OpenAI-compatible: /health, /v1/models, /v1/chat/completions, /v1/completions)
   vulpes export-gguf --model models/tiny-ru.vpm --tokenizer models/ru.vbt --out models/tiny-ru.gguf
+  vulpes expand --model models/ru-base-8m.vpm --add-layers 5 --out models/ru-base-16m.vpm
+                 (function-preserving depth expansion: appended blocks are identity at step 0)
   vulpes inspect --model models/tiny-ru.gguf
   vulpes eval    --model models/tiny-ru.vpm --tokenizer models/ru.vbt --val-data data/ru_val.txt
   vulpes bench   --model models/tiny-ru.vpm --tokenizer models/ru.vbt [--tokens 64]   (prefill/decode tok/s)
@@ -1540,6 +1543,62 @@ fn export_cmd(argv: &[String]) {
         tensors.len(),
         bytes as f64 / 1e6,
         quant.name()
+    );
+}
+
+/// Function-preserving depth expansion: append `--add-layers N` new transformer
+/// blocks whose output projections are zero, so every new block is identity
+/// (`x + 0 + 0 = x`). Existing weights are copied verbatim; logits at step 0 are
+/// identical to the source model. Model config comes from the source checkpoint.
+fn expand_cmd(argv: &[String]) {
+    let a = Args::parse(argv);
+    let src_path = a.req("model");
+    let out = a.req("out");
+    let add_layers = a.u("add-layers", 5);
+    if add_layers == 0 {
+        die("--add-layers must be > 0".into());
+    }
+    let mut c_src = Ctx::new();
+    let (src, mut meta) = Llama::load_with_meta(&mut c_src, Path::new(&src_path))
+        .unwrap_or_else(|e| die(format!("load {}: {}", src_path, e)));
+    let mut ncfg = src.cfg.clone();
+    ncfg.n_layers += add_layers;
+    ncfg.validate().unwrap_or_else(|e| die(format!("expanded config: {}", e)));
+    let mut c_dst = Ctx::new();
+    let mut rng = Rng::new(a.u("seed", 1337) as u64);
+    let dst = Llama::init(&mut c_dst, ncfg.clone(), &mut rng);
+    let src_map: HashMap<String, usize> = src.param_list().into_iter().collect();
+    let mut copied = 0usize;
+    let mut zeroed = 0usize;
+    for (name, did) in dst.param_list() {
+        if let Some(&sid) = src_map.get(&name) {
+            let data = c_src.data(sid).data.clone();
+            if c_dst.data(did).data.len() != data.len() {
+                die(format!("shape mismatch for {}", name));
+            }
+            c_dst.nodes[did].data.data = data;
+            copied += 1;
+        } else if name.ends_with(".weight") && !name.ends_with("_norm.weight") {
+            for v in c_dst.nodes[did].data.data.iter_mut() {
+                *v = 0.0;
+            }
+            zeroed += 1;
+        }
+    }
+    meta.push(("expanded_from".into(), src_path.clone()));
+    meta.push(("added_layers".into(), add_layers.to_string()));
+    dst.save_with_meta(&c_dst, Path::new(&out), &meta)
+        .unwrap_or_else(|e| die(format!("save {}: {}", out, e)));
+    eprintln!(
+        "expanded {} -> {}: layers {} -> {}, params {:.2}M -> {:.2}M (copied {} tensors, zeroed {} new matrices)",
+        src_path,
+        out,
+        src.cfg.n_layers,
+        ncfg.n_layers,
+        src.cfg.n_params() as f64 / 1e6,
+        ncfg.n_params() as f64 / 1e6,
+        copied,
+        zeroed
     );
 }
 

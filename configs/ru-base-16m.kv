@@ -1,0 +1,23 @@
+# 16M база: расширение ru-base-8m (4 слоя) до 9 слоёв (identity-вставка, 16.18M).
+# Продолжение предобучения: vulpes train --config configs\ru-base-16m.kv --tokens <corpus.ids> \
+#   --tokenizer models\ru_base.vbt --val-data <val.txt> --text --steps 6000 --lr 7e-4 --save-every 1000 --eval-every 2000 --save-best
+dim = 384
+layers = 9
+heads = 8
+kv-heads = 4
+ffn = 1024
+ctx = 384
+rope-base = 10000
+eps = 1e-5
+tie = 1
+
+steps = 6000
+batch = 8
+lr = 7e-4
+warmup = 300
+min-lr-ratio = 0.1
+wd = 0.1
+clip = 1.0
+log-every = 200
+eval-every = 2000
+seed = 1337
