@@ -8,6 +8,24 @@ mod server;
 #[global_allocator]
 static GLOBAL_ALLOC: pool_alloc::PoolAlloc = pool_alloc::PoolAlloc;
 
+/// Windows schedules background processes onto E-cores (observed: 8 batch
+/// workers got ~0.5 core each and the step took 2x longer). Raising the
+/// trainer to HIGH_PRIORITY_CLASS keeps one full core per worker.
+#[cfg(windows)]
+fn raise_process_priority() {
+    extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn SetPriorityClass(handle: *mut core::ffi::c_void, class: u32) -> i32;
+    }
+    const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
+    unsafe {
+        SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    }
+}
+
+#[cfg(not(windows))]
+fn raise_process_priority() {}
+
 use grammar::JsonGrammar;
 
 /// Ctrl+C during training: first press requests a graceful stop (finish the step,
@@ -756,6 +774,7 @@ fn finish_meta(mut base: Vec<(String, String)>, report: &TrainReport) -> Vec<(St
 }
 
 fn train_cmd(argv: &[String]) {
+    raise_process_priority();
     let a = Args::parse(argv);
     let src = CfgSrc::new(&a);
     let tok = load_tok(&a.req("tokenizer"));
