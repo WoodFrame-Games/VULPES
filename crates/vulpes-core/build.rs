@@ -48,6 +48,20 @@ fn run(cmd: &str, args: &[&str]) {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    if std::env::var("CARGO_FEATURE_OPENBLAS").is_ok() {
+        println!("cargo:rerun-if-env-changed=VULPES_OPENBLAS_DIR");
+        let dir = std::env::var("VULPES_OPENBLAS_DIR")
+            .unwrap_or_else(|_| "C:\\msys64\\ucrt64".to_string());
+        let lib = PathBuf::from(&dir).join("lib");
+        if !lib.join("libopenblas.dll.a").exists() {
+            panic!(
+                "openblas: {} not found (install mingw-w64-ucrt-x86_64-openblas or set VULPES_OPENBLAS_DIR)",
+                lib.join("libopenblas.dll.a").display()
+            );
+        }
+        println!("cargo:rustc-link-search=native={}", lib.display());
+        println!("cargo:rustc-link-lib=dylib=openblas");
+    }
     if std::env::var("CARGO_FEATURE_NATIVE_KERNELS").is_err() {
         return;
     }

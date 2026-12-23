@@ -1,5 +1,6 @@
 //! vulpes-core: tensors, kernels and reverse-mode autograd. No external deps.
 pub mod autograd;
+pub mod fastmath;
 pub mod ops;
 pub mod pool;
 pub mod rng;

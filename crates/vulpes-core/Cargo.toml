@@ -7,5 +7,8 @@ license.workspace = true
 [features]
 # C + x86-64 assembly GEMMs (csrc/, asm/); needs clang/gcc + ar.
 native-kernels = []
+# OpenBLAS sgemm (Fortran/asm, from MSYS2 ucrt64) instead of the Rust kernels;
+# needs libopenblas + libgfortran/libgomp/libgcc DLLs at runtime.
+openblas = []
 
 [dependencies]

@@ -1,4 +1,4 @@
-//! Forward math. Every function is pure: shapes in, fresh tensor out.
+﻿//! Forward math. Every function is pure: shapes in, fresh tensor out.
 
 use crate::simd;
 use crate::tensor::Tensor;
@@ -120,7 +120,7 @@ pub fn rmsnorm(x: &Tensor, w: &Tensor, eps: f32) -> Tensor {
 pub fn silu(x: &Tensor) -> Tensor {
     let mut y = x.clone();
     for v in y.data.iter_mut() {
-        *v = *v / (1.0 + (-*v).exp());
+        *v = *v / (1.0 + crate::fastmath::fast_exp(-*v));
     }
     y
 }
@@ -135,7 +135,7 @@ pub fn softmax(x: &Tensor) -> Tensor {
         let mx = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
         let mut sum = 0.0f32;
         for j in 0..n {
-            let e = (row[j] - mx).exp();
+            let e = crate::fastmath::fast_exp(row[j] - mx);
             y.data[r * n + j] = e;
             sum += e;
         }
@@ -161,7 +161,7 @@ pub fn causal_softmax_offset(x: &Tensor, offset: usize) -> Tensor {
             let mx = row[..=last].iter().cloned().fold(f32::NEG_INFINITY, f32::max);
             let mut sum = 0.0f32;
             for j in 0..=last {
-                let e = (row[j] - mx).exp();
+                let e = crate::fastmath::fast_exp(row[j] - mx);
                 y.data[base + j] = e;
                 sum += e;
             }
@@ -364,7 +364,7 @@ pub fn flash_attention_forward(q: &Tensor, k: &Tensor, v: &Tensor, scale: f32, c
                 }
                 let mut sum = 0.0f32;
                 for j in 0..=last {
-                    let e = (row[j] - mx).exp();
+                    let e = crate::fastmath::fast_exp(row[j] - mx);
                     row[j] = e;
                     sum += e;
                 }
@@ -451,7 +451,7 @@ pub fn flash_attention_backward(
                 let l = lse.data[hi * t + b0 + i];
                 let last = b0 + i;
                 for j in 0..=last {
-                    row[j] = (row[j] * scale - l).exp();
+                    row[j] = crate::fastmath::fast_exp(row[j] * scale - l);
                 }
                 for j in (last + 1)..kend {
                     row[j] = 0.0;
@@ -515,8 +515,8 @@ pub fn kl_div(student: &Tensor, teacher: &Tensor, temp: f32) -> Tensor {
         let mut se = vec![0.0f32; v];
         let mut te = vec![0.0f32; v];
         for j in 0..v {
-            se[j] = ((srow[j] - smax) / temp).exp();
-            te[j] = ((trow[j] - tmax) / temp).exp();
+            se[j] = crate::fastmath::fast_exp((srow[j] - smax) / temp);
+            te[j] = crate::fastmath::fast_exp((trow[j] - tmax) / temp);
             ssum += se[j];
             tsum += te[j];
         }

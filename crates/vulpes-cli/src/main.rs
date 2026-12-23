@@ -2,7 +2,11 @@
 
 mod dashboard;
 mod grammar;
+mod pool_alloc;
 mod server;
+
+#[global_allocator]
+static GLOBAL_ALLOC: pool_alloc::PoolAlloc = pool_alloc::PoolAlloc;
 
 use grammar::JsonGrammar;
 

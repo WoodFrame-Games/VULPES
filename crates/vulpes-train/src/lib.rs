@@ -1,4 +1,4 @@
-//! AdamW + training/distillation loop. Manual backprop through vulpes-core.
+﻿//! AdamW + training/distillation loop. Manual backprop through vulpes-core.
 
 use std::fs;
 use std::io;
@@ -330,6 +330,13 @@ pub fn train(
     let v = model.cfg.vocab_size;
     let auto_workers = vulpes_core::pool::pool().size().min(cfg.batch.max(1));
     let workers = if cfg.workers == 0 { auto_workers } else { cfg.workers }.clamp(1, cfg.batch.max(1));
+    // Data-parallel workers each run single-threaded GEMMs; let OpenBLAS use its
+    // own threads only in the sequential path (otherwise cores are oversubscribed).
+    if workers > 1 && teacher.is_none() {
+        vulpes_core::simd::set_gemm_threads(1);
+    } else {
+        vulpes_core::simd::set_gemm_threads(vulpes_core::pool::pool().size());
+    }
 
     for step in start_step..cfg.steps {
         let lr = lr_at(step, cfg);
@@ -358,9 +365,15 @@ pub fn train(
                         for id in 0..n_params {
                             wctx.param(master.nodes[id].data.clone());
                         }
+                        let prof = std::env::var("VULPES_PROFILE").is_ok();
+                        let _ = vulpes_core::simd::prof_take();
+                        let t_worker = Instant::now();
+                        let mut t_fwd = 0.0f64;
+                        let mut t_bwd = 0.0f64;
                         let mut lsum = 0.0f32;
                         let mut toks = 0usize;
                         for (input, target, mask) in samples {
+                            let t0 = Instant::now();
                             let logits = model.forward(&mut wctx, input);
                             let ce = if mask.iter().any(|&m| m == 0) {
                                 wctx.cross_entropy_masked(logits, target, mask)
@@ -368,19 +381,34 @@ pub fn train(
                                 wctx.cross_entropy(logits, target)
                             };
                             let scaled = wctx.mul_scalar(ce, 1.0 / cfg.batch as f32);
+                            t_fwd += t0.elapsed().as_secs_f64();
+                            let t1 = Instant::now();
                             wctx.backward(scaled);
+                            t_bwd += t1.elapsed().as_secs_f64();
                             lsum += wctx.data(ce).data[0];
                             toks += target.len();
                             wctx.truncate(n_params);
                         }
+                        let (cats, calls) = vulpes_core::simd::prof_take();
+                        let t_grads = Instant::now();
                         let grads: Vec<Vec<f32>> = (0..n_params)
                             .map(|id| wctx.grad(id).map(|g| g.data.clone()).unwrap_or_default())
                             .collect();
+                        if prof {
+                            let total = t_worker.elapsed().as_secs_f64();
+                            let acc: f64 = cats.iter().sum();
+                            eprintln!(
+                                "[prof][worker {}] total {:.2}s fwd {:.2}s bwd {:.2}s | gemm {:.2}s attn {:.2}s ce {:.2}s other {:.2}s ({} scopes) grads {:.3}s",
+                                w, total, t_fwd, t_bwd, cats[0], cats[1], cats[2], t_fwd + t_bwd - acc,
+                                calls, t_grads.elapsed().as_secs_f64()
+                            );
+                        }
                         (lsum, toks, grads)
                     }));
                 }
                 handles.into_iter().map(|h| h.join().expect("batch worker panicked")).collect::<Vec<_>>()
             });
+            let t_gather = Instant::now();
             for (lsum, toks, grads) in results {
                 step_loss += lsum;
                 tok_count += toks;
@@ -389,6 +417,9 @@ pub fn train(
                         ctx.add_grad_data(id, &g);
                     }
                 }
+            }
+            if std::env::var("VULPES_PROFILE").is_ok() {
+                eprintln!("[prof][main] gather {:.3}s", t_gather.elapsed().as_secs_f64());
             }
         } else {
         for (input, target, mask) in &batch {

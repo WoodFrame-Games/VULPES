@@ -309,7 +309,7 @@ impl Ctx {
                 let mut dx = Tensor::zeros(&xd.shape);
                 for i in 0..xd.numel() {
                     let v = xd.data[i];
-                    let sig = 1.0 / (1.0 + (-v).exp());
+                    let sig = 1.0 / (1.0 + crate::fastmath::fast_exp(-v));
                     dx.data[i] = g.data[i] * (sig + v * sig * (1.0 - sig));
                 }
                 vec![(*x, dx)]
@@ -417,6 +417,7 @@ impl Ctx {
                 vec![(*x, dx)]
             }
             Op::FlashAttention { q, k, v, scale, lse } => {
+                let _prof = crate::simd::ProfGuard::new(1);
                 let qd = &self.nodes[*q].data;
                 let kd = &self.nodes[*k].data;
                 let vd = &self.nodes[*v].data;
@@ -426,6 +427,7 @@ impl Ctx {
                 vec![(*q, dq), (*k, dk), (*v, dv)]
             }
             Op::CrossEntropy { logits, targets } => {
+                let _prof = crate::simd::ProfGuard::new(2);
                 let ld = &self.nodes[*logits].data;
                 let (t, v) = (ld.shape[0], ld.shape[1]);
                 let probs = ops::softmax(ld);
@@ -438,6 +440,7 @@ impl Ctx {
                 vec![(*logits, dl)]
             }
             Op::CrossEntropyMasked { logits, targets, mask } => {
+                let _prof = crate::simd::ProfGuard::new(2);
                 let ld = &self.nodes[*logits].data;
                 let (t, v) = (ld.shape[0], ld.shape[1]);
                 let mut dl = ops::softmax(ld);
@@ -556,6 +559,7 @@ impl Ctx {
 
     /// Flash causal attention over q, k, v [H, T, D] (same head count; GQA via repeat_kv).
     pub fn attention(&mut self, q: usize, k: usize, v: usize, scale: f32) -> usize {
+        let _prof = crate::simd::ProfGuard::new(1);
         let (o, lse) = ops::flash_attention_forward(
             &self.nodes[q].data,
             &self.nodes[k].data,
@@ -567,11 +571,13 @@ impl Ctx {
     }
 
     pub fn cross_entropy(&mut self, logits: usize, targets: &[u32]) -> usize {
+        let _prof = crate::simd::ProfGuard::new(2);
         let (loss, _) = ops::cross_entropy(&self.nodes[logits].data, targets);
         self.push(loss, Op::CrossEntropy { logits, targets: targets.to_vec() }, &[logits])
     }
 
     pub fn cross_entropy_masked(&mut self, logits: usize, targets: &[u32], mask: &[u8]) -> usize {
+        let _prof = crate::simd::ProfGuard::new(2);
         let (loss, _) = ops::cross_entropy_masked(&self.nodes[logits].data, targets, mask);
         self.push(
             loss,
