@@ -590,8 +590,9 @@ fn parse_log(path: &Path) -> LogInfo {
     info.status = if done {
         "done"
     } else if info.exists && info.rows.is_empty() {
-        // started (model/data lines) but the first step line is not written yet
-        if info.age_s < 240.0 { "running" } else { "idle" }
+        // started (model/data lines) but the first step line is not written yet:
+        // for a 32M model 100 steps can take 10+ minutes.
+        if info.age_s < 1200.0 { "running" } else { "idle" }
     } else if info.exists && info.age_s < stale_after {
         "running"
     } else if info.exists {
@@ -648,7 +649,17 @@ fn snapshot(state: &DashState) -> String {
         (state.cfg.log.clone(), state.cfg.csv.clone())
     };
     let (csv_rows, csv_exists, csv_age) = parse_csv(&csv_path);
-    let log = parse_log(&log_path);
+    let mut log = parse_log(&log_path);
+    // A running trainer may be silent between log lines (log_every=100 at 32M);
+    // if a sibling `<log>.pid` is alive, report "running".
+    if log.status != "done" {
+        let pid_path = log_path.with_extension("pid");
+        if let Some(pid) = std::fs::read_to_string(&pid_path).ok().and_then(|s| s.trim().parse::<u32>().ok()) {
+            if pid_alive(pid) {
+                log.status = "running";
+            }
+        }
+    }
     // While the live log has step lines, it is the current run: show it; the CSV
     // is written only when a run finishes (or is left over from a previous run).
     let (rows, source) = if !log.rows.is_empty() {
