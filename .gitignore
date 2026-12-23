@@ -20,3 +20,4 @@
 /models/*.jsonl
 
 /models/_*
+bench/*.exe
