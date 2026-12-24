@@ -1188,17 +1188,39 @@ pub fn llama_meta(cfg: &LlamaConfig, tok: &Tokenizer, name: &str, file_type: u32
 }
 
 /// Build GGUF tensors from a checkpoint model.
+///
+/// VULPES applies RoPE to half-split pairs (i, i + head_dim/2); llama.cpp's
+/// LLaMA graph uses GGML_ROPE_TYPE_NORMAL (adjacent pairs (2i, 2i+1)). The Q/K
+/// projection output rows are therefore permuted per head on export (and
+/// un-permuted when VULPES reads a GGUF back), which makes the same weights
+/// work in llama.cpp / wllama.
 pub fn model_tensors(ctx: &vulpes_core::Ctx, model: &vulpes_nn::Llama) -> Vec<OutTensor> {
+    let hd = model.cfg.head_dim();
     model
         .param_list()
         .into_iter()
         .map(|(name, id)| {
             let t = ctx.data(id);
+            let mut data = t.data.clone();
+            if (name.ends_with(".attn_q.weight") || name.ends_with(".attn_k.weight")) && t.ndim() == 2 {
+                let out = t.shape[0];
+                let cols = t.shape[1];
+                let half = hd / 2;
+                let old = data.clone();
+                for head in 0..out / hd {
+                    for j in 0..hd {
+                        let src_local = if j % 2 == 0 { j / 2 } else { half + j / 2 };
+                        let src = (head * hd + src_local) * cols;
+                        let dst = (head * hd + j) * cols;
+                        data[dst..dst + cols].copy_from_slice(&old[src..src + cols]);
+                    }
+                }
+            }
             OutTensor {
                 keep_f32: t.ndim() == 1,
                 name,
                 shape: t.shape.clone(),
-                data: t.data.clone(),
+                data,
             }
         })
         .collect()

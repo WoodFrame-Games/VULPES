@@ -404,12 +404,31 @@ impl Llama {
         let f = cfg.ffn_dim;
         let tok_emb = ctx.param(get("token_embd.weight", &[cfg.vocab_size, d])?);
         let mut layers = Vec::with_capacity(cfg.n_layers);
+        // GGUF stores Q/K rows permuted for llama.cpp's adjacent-pair RoPE;
+        // restore VULPES' half-split layout.
+        let unpermute_qk = |mut t: Tensor| -> Tensor {
+            let out = t.shape[0];
+            let cols = t.shape[1];
+            let half = hd / 2;
+            let old = t.data.clone();
+            for head in 0..out / hd {
+                for i in 0..half {
+                    let src_even = (head * hd + 2 * i) * cols;
+                    let src_odd = (head * hd + 2 * i + 1) * cols;
+                    let dst0 = (head * hd + i) * cols;
+                    let dst1 = (head * hd + half + i) * cols;
+                    t.data[dst0..dst0 + cols].copy_from_slice(&old[src_even..src_even + cols]);
+                    t.data[dst1..dst1 + cols].copy_from_slice(&old[src_odd..src_odd + cols]);
+                }
+            }
+            t
+        };
         for i in 0..cfg.n_layers {
             let p = |n: &str| format!("blk.{}.{}", i, n);
             layers.push(LayerWeights {
                 attn_norm: ctx.param(get(&p("attn_norm.weight"), &[d])?),
-                wq: ctx.param(get(&p("attn_q.weight"), &[d, d])?),
-                wk: ctx.param(get(&p("attn_k.weight"), &[kv, d])?),
+                wq: ctx.param(unpermute_qk(get(&p("attn_q.weight"), &[d, d])?)),
+                wk: ctx.param(unpermute_qk(get(&p("attn_k.weight"), &[kv, d])?)),
                 wv: ctx.param(get(&p("attn_v.weight"), &[kv, d])?),
                 wo: ctx.param(get(&p("attn_output.weight"), &[d, d])?),
                 ffn_norm: ctx.param(get(&p("ffn_norm.weight"), &[d])?),
