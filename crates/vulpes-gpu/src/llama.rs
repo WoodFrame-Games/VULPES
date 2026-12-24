@@ -113,6 +113,8 @@ pub struct GpuLlama {
     sq_partial: Buffer,
     opt_scale: Buffer,
     loss_rows: Buffer,
+    /// Optional sleep after each microbatch to leave GPU/CPU headroom for other apps.
+    pub yield_ms: u64,
 }
 
 fn lin_nt(
@@ -373,6 +375,7 @@ impl GpuLlama {
             sq_partial,
             opt_scale,
             loss_rows,
+            yield_ms: 0,
         })
     }
 
@@ -682,6 +685,9 @@ impl GpuLlama {
                 );
             }
             loss_sum += losses.iter().map(|&x| x as f64).sum::<f64>();
+            if self.yield_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(self.yield_ms));
+            }
             start += s;
         }
         Ok((loss_sum / total_tokens as f64) as f32)

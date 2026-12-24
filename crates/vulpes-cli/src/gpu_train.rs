@@ -70,6 +70,7 @@ pub fn run_gpu_train(
         .map(|(n, id)| (n, ctx.data(id).data.clone()))
         .collect();
     let micro = a.u("gpu-micro-batch", 8).max(1);
+    let yield_ms = a.u("gpu-yield-ms", 0);
     let gcfg = GpuModelConfig {
         vocab_size: model.cfg.vocab_size,
         dim: model.cfg.dim,
@@ -85,14 +86,16 @@ pub fn run_gpu_train(
     };
     let mut gpu = GpuLlama::new(gcfg, &names_vals, tcfg.batch.max(1))
         .unwrap_or_else(|e| die(format!("gpu init: {}", e)));
+    gpu.yield_ms = yield_ms as u64;
     drop(names_vals);
     eprintln!(
-        "gpu: {} | {:.2}M params, micro-batch {} ({} tokens), {} layers",
+        "gpu: {} | {:.2}M params, micro-batch {} ({} tokens), {} layers, yield {} ms/microbatch",
         gpu.gpu.name(),
         gpu.total_params() as f64 / 1e6,
         micro,
         micro * model.cfg.ctx_len,
-        model.cfg.n_layers
+        model.cfg.n_layers,
+        yield_ms
     );
 
     let params_ids = model.param_ids();

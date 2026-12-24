@@ -27,6 +27,23 @@ fn raise_process_priority() {
 #[cfg(not(windows))]
 fn raise_process_priority() {}
 
+/// GPU training runs at BELOW_NORMAL priority so desktop/game/browser CPU work
+/// is not delayed; the GPU itself is time-sliced by the driver.
+#[cfg(windows)]
+fn lower_process_priority() {
+    extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn SetPriorityClass(handle: *mut core::ffi::c_void, class: u32) -> i32;
+    }
+    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+    unsafe {
+        SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+    }
+}
+
+#[cfg(not(windows))]
+fn lower_process_priority() {}
+
 use grammar::JsonGrammar;
 
 /// Ctrl+C during training: first press requests a graceful stop (finish the step,
@@ -777,8 +794,12 @@ fn finish_meta(mut base: Vec<(String, String)>, report: &TrainReport) -> Vec<(St
 }
 
 fn train_cmd(argv: &[String]) {
-    raise_process_priority();
     let a = Args::parse(argv);
+    if a.has("gpu") {
+        lower_process_priority();
+    } else {
+        raise_process_priority();
+    }
     let src = CfgSrc::new(&a);
     let tok = load_tok(&a.req("tokenizer"));
     let out = a.get("out").unwrap_or("models/tiny-ru.vpm").to_string();
