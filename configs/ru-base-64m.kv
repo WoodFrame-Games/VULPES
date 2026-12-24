@@ -1,0 +1,22 @@
+# 64M base: 38 layers (depth-expanded from 32M best +19 identity layers), dim 384.
+dim = 384
+layers = 38
+heads = 8
+kv-heads = 4
+ffn = 1024
+ctx = 384
+rope-base = 10000
+eps = 1e-5
+tie = 1
+
+steps = 3147
+batch = 64
+lr = 4e-4
+warmup = 100
+min-lr-ratio = 0.1
+wd = 0.1
+clip = 1.0
+log-every = 20
+eval-every = 500
+save-every = 200
+seed = 1337
