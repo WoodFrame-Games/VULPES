@@ -794,12 +794,8 @@ fn finish_meta(mut base: Vec<(String, String)>, report: &TrainReport) -> Vec<(St
 }
 
 fn train_cmd(argv: &[String]) {
+    raise_process_priority();
     let a = Args::parse(argv);
-    if a.has("gpu") {
-        lower_process_priority();
-    } else {
-        raise_process_priority();
-    }
     let src = CfgSrc::new(&a);
     let tok = load_tok(&a.req("tokenizer"));
     let out = a.get("out").unwrap_or("models/tiny-ru.vpm").to_string();
