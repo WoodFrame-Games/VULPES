@@ -282,24 +282,48 @@ fn tokenizer_cmd(argv: &[String]) {
             let tok = load_tok(&a.req("tokenizer"));
             let input = a.req("input");
             let out = a.req("output");
+            // Tokenize in chunks cut at a boundary between a non-whitespace run
+            // and a following whitespace run. BPE words never span that boundary
+            // (leading whitespace is glued to the next word), so the token stream
+            // is identical to a single whole-file encode, while peak memory stays
+            // small instead of materializing every word of a multi-GB corpus.
             let text = std::fs::read_to_string(&input).unwrap_or_else(|e| die(format!("{}: {}", input, e)));
             let t0 = Instant::now();
-            let ids = tok.encode(&text);
-            let mut bytes = Vec::with_capacity(ids.len() * 4);
-            for id in &ids {
-                bytes.extend_from_slice(&id.to_le_bytes());
-            }
             if let Some(dir) = Path::new(&out).parent() {
                 if !dir.as_os_str().is_empty() {
                     let _ = std::fs::create_dir_all(dir);
                 }
             }
-            std::fs::write(&out, &bytes).unwrap_or_else(|e| die(format!("{}: {}", out, e)));
+            let file = std::fs::File::create(&out).unwrap_or_else(|e| die(format!("{}: {}", out, e)));
+            let mut w = std::io::BufWriter::with_capacity(8 << 20, file);
+            const CHUNK: usize = 8 << 20;
+            let mut tokens = 0usize;
+            let mut start = 0usize;
+            let mut prev_ws = false;
+            let mut flush_chunk = |tok: &Tokenizer, w: &mut std::io::BufWriter<std::fs::File>, s: &str| -> usize {
+                let ids = tok.encode(s);
+                for id in &ids {
+                    w.write_all(&id.to_le_bytes()).unwrap_or_else(|e| die(format!("{}: {}", out, e)));
+                }
+                ids.len()
+            };
+            for (i, c) in text.char_indices() {
+                let ws = c.is_whitespace();
+                if ws && !prev_ws && i > start && i - start >= CHUNK {
+                    tokens += flush_chunk(&tok, &mut w, &text[start..i]);
+                    start = i;
+                }
+                prev_ws = ws;
+            }
+            if start < text.len() {
+                tokens += flush_chunk(&tok, &mut w, &text[start..]);
+            }
+            w.flush().unwrap_or_else(|e| die(format!("{}: {}", out, e)));
             let secs = t0.elapsed().as_secs_f32().max(1e-6);
             eprintln!(
                 "encoded {} chars -> {} tokens in {:.2}s ({:.2} MB/s) -> {}",
                 text.len(),
-                ids.len(),
+                tokens,
                 secs,
                 text.len() as f64 / 1e6 / secs as f64,
                 out
